@@ -224,7 +224,15 @@ class Brain:
         farm = self.farm if farm is None else farm
         ignore = self.ignore if ignore is None else ignore
         for m in view.mobs:
-            if m.rarity in farm or m.rarity in ignore:
+            if m.rarity in farm:
+                continue
+            if m.rarity in ignore:
+                # v1.2：忽略的小怪不打也不当真威胁，但不该迎面撞上去挨打 → 贴脸时轻微让开
+                d = self._dist(C.CX, C.CY, m.x, m.y)
+                if d < C.IGNORE_KEEP_OUT and d > 1:
+                    w = (1.0 - d / C.IGNORE_KEEP_OUT) * 1.8
+                    dx += (C.CX - m.x) / d * w
+                    dy += (C.CY - m.y) / d * w
                 continue
             if tgt is not None and m is tgt:
                 continue
@@ -422,9 +430,13 @@ class Brain:
         depth_mode = bool(C.DEPTH_FIRST and self.depth_latched and view.player_hp >= C.LOW_HP)
         allow_fight = True
         if depth_mode:
-            near = [m for m in mobs if self._dist(cx, cy, m.x, m.y) <= C.FIGHT_NEAR_RADIUS]
-            allow_fight = (self.main_rarity is not None and bool(near)
-                           and all(m.rarity == self.main_rarity for m in near))
+            # v1.2：只看「不忽略」的怪（忽略集合里的是 ≤a-1 的小怪，不算威胁也不该妨碍开打）；
+            #       附近不忽略的怪全在可打档（a 或 a+1，没有更高的压场）才停下来打——优先打 a+1，其次 a；
+            #       否则（附近有 a+2 以上的）当赶路绕开。
+            #       旧版要求「全是 a」：Jungle 里 a 级怪身边常跟着几只小怪 → 永远不还手，被追着打死。
+            near = [m for m in mobs if self._dist(cx, cy, m.x, m.y) <= C.FIGHT_NEAR_RADIUS and m.rarity not in self.ignore]
+            allow_fight = (self.main_rarity is not None and self.main_rarity in farm
+                           and bool(near) and all(m.rarity in farm for m in near))
             if not allow_fight:
                 self.target = None
         cands = []

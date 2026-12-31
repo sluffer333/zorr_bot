@@ -41,9 +41,37 @@ def use_domain(domain: str):
 W, H = 1280, 800
 CX, CY = W // 2, H // 2
 
+# ---------- 地图（v1.2：只打 Jungle） ----------
+MAP = "Jungle"       # 启动时在主菜单点选的地图标签（Plains / Desert / Ocean / Jungle / Arctic / ...）；空字符串 = 不切图，沿用 profile 上次选的
+# 各地图地表配色（视觉用）：bg=地表底色（HUD 遮挡区涂它）；wall/wall_tol=墙体颜色掩码（"flat"=±tol 匹配）；"jungle"=绿色墙体专用判定（见 vision._wall_mask）
+MAP_PALETTE = {
+    "plains": {"bg": (28, 164, 100), "wall": (108, 68, 44), "wall_tol": 40, "wall_rule": "flat"},
+    # Jungle 实测（2026-12-31 headless 截图）：地表主色 ≈ RGB(57,160,71)（另有一片偏亮的 (50,168,82) 草地、零散深一点的小圆点），
+    # 墙 = 深绿色细藤条 ≈ RGB(41,134,64)。墙和地表只差 ~25 个 G 值，固定 ±tol 分不开 → 用专用规则
+    "jungle": {"bg": (57, 160, 71), "wall": (41, 134, 64), "wall_tol": 0, "wall_rule": "jungle"},
+}
+
 # ---------- 颜色（RGB） ----------
-BG = (28, 164, 100)          # 草地底色 #1ca464
+BG = (28, 164, 100)          # 草地底色 #1ca464（use_map 会按地图改写）
 WALL = (108, 68, 44)         # 墙体 #6c442c
+WALL_TOL = 40                # 墙体判定容差（wall_rule="flat" 时用）
+WALL_RULE = "flat"           # "flat"=±tol 匹配 WALL；"jungle"=Jungle 深绿藤条判定
+
+
+def use_map(name: str) -> bool:
+    """切换地图：设置 MAP，并把视觉配色（BG / WALL / WALL_TOL / WALL_RULE）换成该地图的。
+    没适配过的地图返回 False，配色退回 Plains。"""
+    global MAP, BG, WALL, WALL_TOL, WALL_RULE
+    MAP = (name or "").strip()
+    pal = MAP_PALETTE.get(MAP.lower())
+    ok = pal is not None
+    pal = pal or MAP_PALETTE["plains"]
+    BG, WALL, WALL_TOL, WALL_RULE = pal["bg"], pal["wall"], pal["wall_tol"], pal["wall_rule"]
+    return ok
+
+
+use_map(MAP)
+
 PLAYER_HP = (252, 156, 188)  # 自己血条粉色 #fc9cbc
 BAR_LIME = (132, 228, 60)    # 怪物血条填充（受损时）#84e43c
 BAR_WHITE = (252, 252, 252)  # 怪物血条（满血时白）
@@ -82,6 +110,7 @@ SAFE_NEED_NEXT = 3           # 之后每一级需要 3 个不低于上一级的�
 # 新分档规则（2026-12-24）：装配了 ≥HIGH_EQUIP_NEED 个同稀有度 a 的花瓣 →
 #   忽略 rank ≤ a-1 的怪；可打 rank==a 的怪，优先打 rank==a+1 的怪；逃离 rank ≥ a+2 的怪
 HIGH_EQUIP_NEED = 5
+IGNORE_KEEP_OUT = 150       # v1.2：被忽略的小怪（rank ≤ a-1）不追不打，但贴到这么近还是会撞上挨打 → 轻微让开
 
 # 锁敌：选定目标后一直打同一只，直到它连续不见 LOCK_LOST_GRACE 秒（视为已打死）才换下一只
 LOCK_MATCH_RADIUS = 90       # 相邻两帧判定「同一只」的最大位移(px)

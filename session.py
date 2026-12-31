@@ -18,11 +18,43 @@ LAUNCH_ARGS = [
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows",
-    # 内存收紧（本机可用内存紧张时 Chromium 容易 OOM）
-    "--js-flags=--max-old-space-size=384",
-    "--renderer-process-limit=2",
+    # 内存收紧（v1.2 方案1：实测 4 进程 ~530MB → 无头再加 HEADLESS_ARGS 的 --single-process 后 1 进程 ~430MB）
+    "--js-flags=--max-old-space-size=128",
+    "--renderer-process-limit=1",
+    "--disable-gpu",
+    "--disable-gpu-compositing",
+    "--disable-software-rasterizer",
+    "--process-per-site",
+    "--disable-site-isolation-trials",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-translate",
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disk-cache-size=33554432",
     "--disable-features=Translate,BackForwardCache,CalculateNativeWinOcclusion,MediaRouter",
 ]
+
+# 无头（chrome-headless-shell）专用：把 gpu/utility/renderer 进程全部并进主进程 → 1 个进程 ≈430MB（实测截图 50ms、rAF 60fps 不受影响）。
+# 有头模式不加（有头 Chrome 的 --single-process 在 Windows 上不稳）。
+HEADLESS_ARGS = [
+    "--single-process",
+]
+
+# v1.2：主菜单的地图/区域按钮（.servers 里两行 .btn：EU/US/AS 与 Plains/Desert/.../Jungle/...）。
+# 传地图名（如 "Jungle"）→ 返回该按钮是否已选中 + 中心坐标 + 当前选中的按钮名 + localStorage.server（如 eu-jungle）
+SERVER_BTN_JS = """(name) => {
+  const btns = Array.from(document.querySelectorAll('.servers .btn'));
+  const nm = (b) => ((b.querySelector('span') && b.querySelector('span').getAttribute('stroke')) || b.textContent || '').trim();
+  const tgt = btns.find(b => nm(b).toLowerCase() === name.toLowerCase());
+  const sel = btns.filter(b => b.classList.contains('selected')).map(nm);
+  let srv = '';
+  try { const e = Object.entries(localStorage).find(x => x[0] === 'server'); srv = e ? e[1] : ''; } catch (err) {}
+  if (!tgt) return {found: false, selected: false, cur: sel, server: srv};
+  const r = tgt.getBoundingClientRect();
+  return {found: true, selected: tgt.classList.contains('selected'), x: r.x + r.width / 2, y: r.y + r.height / 2,
+          cur: sel, server: srv};
+}"""
 
 # 「挂后台」：有头模式（真渲染，rAF 正常）但把窗口挪到屏幕外 → 不挡视线、不抢焦点，
 # 被别的窗口盖住/最小化也不会被 Chrome 判定为遮挡而停渲染（配合上面 4 个防节流 flag）
@@ -81,7 +113,7 @@ class GameSession:
     # ---------- 生命周期 ----------
     def start(self):
         self._pw = sync_playwright().start()
-        args = list(LAUNCH_ARGS) + (BACKGROUND_ARGS if (self.background and self.headed) else [])
+        args = list(LAUNCH_ARGS) + (HEADLESS_ARGS if not self.headed else (BACKGROUND_ARGS if self.background else []))
         _ap, _ac = C.mem_info()
         if _ac is not None:
             LOG.info("[start] 启动前可提交内存余量 %d MB（可用物理 %s MB）", _ac, _ap)
@@ -97,11 +129,41 @@ class GameSession:
             raise
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.open_game()
+        self.ensure_map()                 # v1.2：只打 Jungle —— 主菜单里点选地图标签
         try:
             if not self.enter_game(timeout=C.STARTUP_ENTER_TIMEOUT):
                 LOG.warning("[start] 等了 %.0fs 还没见到 Play 按钮 / 进游戏（页面可能还在加载）", C.STARTUP_ENTER_TIMEOUT)
         except Exception as e:
             LOG.warning("[start] enter_game 异常（不影响，主循环会再点）：%s", repr(e)[:120])
+
+    def ensure_map(self, name: str = None, timeout: float = 20.0) -> bool:
+        """v1.2：在主菜单点选地图标签（默认 C.MAP，如 Jungle）。点完服务器会切到该地图（localStorage['server'] 如 eu-jungle）。
+        已经是选中的就直接返回；找不到标签 / 切换超时 → warning 并返回 False（不中断，按当前地图继续跑）。"""
+        name = (C.MAP if name is None else name) or ""
+        if not name:
+            return True
+        t0 = time.time()
+        clicked_t = None
+        while time.time() - t0 < timeout:
+            try:
+                st = self.page.evaluate(SERVER_BTN_JS, name)
+            except Exception:
+                st = None
+            if st and st.get("found"):
+                if st.get("selected"):
+                    if clicked_t is None:
+                        LOG.info("[map] 当前地图就是 %s（server=%s）", name, st.get("server") or "-")
+                    else:
+                        LOG.info("[map] 已切到 %s（server=%s），等它重连…", name, st.get("server") or "-")
+                        time.sleep(1.5)
+                    return True
+                if clicked_t is None or time.time() - clicked_t > 6.0:
+                    LOG.info("[map] 当前选的是 %s（server=%s）→ 点地图标签 %s", st.get("cur"), st.get("server") or "-", name)
+                    self.page.mouse.click(st["x"], st["y"])
+                    clicked_t = time.time()
+            time.sleep(0.3)
+        LOG.warning("[map] 切换地图 %s 超时/没找到标签（继续按当前地图跑）", name)
+        return False
 
     def _game_ready(self) -> bool:
         try:

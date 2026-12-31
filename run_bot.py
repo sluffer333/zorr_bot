@@ -17,6 +17,7 @@ from collections import deque
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
@@ -308,10 +309,15 @@ def main():
     ap.add_argument("--keep-open", action="store_true", help="结束后不关浏览器（调试用）")
     ap.add_argument("--domain", default=C.DOMAIN,
                     help="在哪个游戏域名上打（默认 zorr.pro）。不同域名账号互不相通，可用不同 --domain 并行多开")
+    ap.add_argument("--map", default=C.MAP,
+                    help="在主菜单点选哪张地图打（默认 Jungle）。空字符串 = 不切图，沿用 profile 上次选的")
     args = ap.parse_args()
     C.use_domain(args.domain)
+    known_map = C.use_map(args.map)
     setup_logging()
     LOG.info("游戏域名：%s（profile=%s）", C.DOMAIN, C.PROFILE_DIR.name)
+    LOG.info("目标地图：%s（视觉配色规则=%s%s）", C.MAP or "不切换", C.WALL_RULE,
+             "" if (known_map or not C.MAP) else " ⚠ 这张图没适配过，用 Plains 配色兜底")
     gear_every = args.gear_every_deaths
     if gear_every is None:
         gear_every = 0 if args.gear_on_death == 0 else C.GEAR_EVERY_DEATHS
@@ -356,6 +362,20 @@ def main():
             pass
         return
     LOG.info("已进入游戏。开始运行 %.0f 秒（Ctrl+C 停止）", args.seconds)
+    # v1.2：核对画面底色是不是目标地图（没切到 Jungle 还在 Plains 的话底色对不上 → 明确警告）
+    if C.MAP:
+        try:
+            _f = sess.screenshot()
+            if _f is not None:
+                _sm = cv2.resize(_f, (160, 100), interpolation=cv2.INTER_AREA).astype(np.int32)
+                _d = np.abs(_sm - np.array(C.BG[::-1], dtype=np.int32)).max(axis=2)
+                _frac = float((_d < 24).mean())
+                if _frac >= 0.15:
+                    LOG.info("[map] 画面底色匹配 %s（%.0f%%）", C.MAP, _frac * 100)
+                else:
+                    LOG.warning("[map] 画面底色不像 %s（匹配度 %.0f%%）→ 可能没切到 %s 地图", C.MAP, _frac * 100, C.MAP)
+        except Exception as e:
+            LOG.warning("[map] 底色检查失败：%s", repr(e)[:100])
 
     t0 = time.time()
     frame_i = 0
@@ -379,6 +399,7 @@ def main():
                 try:
                     if sess.in_menu():
                         LOG.info("检测到回到菜单，重新进入游戏…")
+                        sess.ensure_map()      # v1.2：回菜单也确认一下还在 Jungle
                         sess.enter_game()
                         nav.reset()
                 except Exception:
@@ -430,6 +451,7 @@ def main():
                             LOG.info("[death] 回到主界面 → 死亡计数 %d/%s 未到点，不整理", deaths_since,
                                      gear_every if gear_every > 0 else "关")
                         LOG.info("[death] 点击 Play 重新进入")
+                        sess.ensure_map()      # v1.2：确认菜单还选着 Jungle 再进
                         sess.enter_game()
                         if want_gear and not loadout.load_state().get("equipped"):
                             do_gear(sess, brain, "主界面无法整理 → 进场后补做")

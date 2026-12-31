@@ -64,6 +64,7 @@ class Vision:
         self.k_open = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 1))
         self.k_close5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.k_close3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        self.k_wall_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))   # Jungle 细藤条墙膨胀用
         self.tutorial_rect = None
         self.player_hp_full_px = 45.0   # 满血时 白+粉 连续段长度（实测 44~45，运行时只增不减）
 
@@ -92,11 +93,27 @@ class Vision:
             v.mobs = [m for m in v.mobs if not (m.rarity == "unknown" and any(abs(m.bar_cx - d.x) < 30 and abs(m.bar_top - d.y) < 40 for d in v.drops))]
         v.n_mobs = len(v.mobs)
 
-        # 5) 墙体网格（缩小后再算，省时间）
+        # 5) 墙体网格（缩小后再算，省时间）；v1.2：按当前地图配色的规则（Plains 棕色 ±tol / Jungle 深绿藤条）
         small = cv2.resize(img, (320, 200), interpolation=cv2.INTER_AREA)
-        wall = _mask_bgr(small, C.WALL, 40)
+        wall = self._wall_mask(small)
+        if C.WALL_RULE == "jungle":
+            # Jungle 的墙是 ~6px 宽的深绿藤条：不膨胀的话缩到 16x20 网格后每格占比 <0.2，brain 的 >0.42 判不出墙
+            wall = cv2.dilate(wall, self.k_wall_dilate)
         v.wall_grid = cv2.resize(wall, (20, 16), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
         return v
+
+    @staticmethod
+    def _wall_mask(img_bgr: np.ndarray) -> np.ndarray:
+        """墙体掩码（uint8 0/255）。"flat": 颜色 ±WALL_TOL；"jungle": 深绿藤条专用规则。"""
+        if C.WALL_RULE == "jungle":
+            b = img_bgr[:, :, 0].astype(np.int16)
+            g = img_bgr[:, :, 1].astype(np.int16)
+            r = img_bgr[:, :, 2].astype(np.int16)
+            # Jungle 实测：地表 (57,160,71)/(50,168,82)/(54,152,67)，墙 (41,134,64)（JPEG 后 133~137）。
+            # 墙：G 落到 [124,148]、R<=54、B<=82 且明显偏绿。g>=124 能排除教程的半透明深绿指示箭头 (~44,119,52)。
+            m = (g >= 124) & (g <= 148) & (r <= 54) & (b <= 82) & ((g - r) >= 60) & ((g - b) >= 40)
+            return m.astype(np.uint8) * 255
+        return _mask_bgr(img_bgr, C.WALL, C.WALL_TOL)
 
     # ---------- 自己血条 ----------
     def _player_hp(self, img_bgr):
