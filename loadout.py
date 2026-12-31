@@ -1,0 +1,733 @@
+"""装备 / 合成管理（DOM + tooltip + 截图判色，列表可滚动）：
+
+流程 manage_loadout():
+  1) 点 Clear 卸下全部已装配花瓣（回到背包）
+  2) 打开背包：滚轮滚动列表，悬停读 tooltip —— 一次扫描读全所有卡片（按 DOM 索引记录 名称/稀有度/描述）
+  3) 合成：打开 Craft 面板 → 清空搜索 → 逐页滚动 craft 列表并用 CDP 截图判色：
+       · 空槽（纯背景）/ 灰卡（不可合成，灰度有深浅但饱和度都很低）/ 彩色卡（可能可合成）
+     → 只对彩色卡悬停读名字（稀有度剪枝：来源稀有度需 ≥ 持有最高稀有度-2，且 ≤ Rare）
+     → 点卡上板 → occ==5（btnOn）才点 Craft；失败会摧毁 1~4 个 → 取下剩余；有新合成则从头再滚一波
+  4) 装配：优先高稀有度、尽量不重复 → 至少 1 个回血/护盾花瓣 → 蛋最多 1 个 → 排除 LOADOUT_AVOID；
+     持有高稀有度时不再装配低 2 级以下的花瓣（持有 Epic 不装 Unusual，持有 Legendary 不装 Rare…）；
+     点击按 DOM index 定位（scrollIntoView 滚到卡片），点击后按 DOM 数量变化同步索引，不做重复全量扫描
+  5) 结果写入 loadout_state.json，主循环据此更新「威胁豁免」阶梯
+"""
+import base64
+import json
+import logging
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+import config as C
+
+LOG = logging.getLogger("bot")
+
+STATE_PATH = Path(__file__).with_name("loadout_state.json")
+
+
+def state_path() -> Path:
+    """装备状态文件；非默认域名带后缀（loadout_state_xxx.json），多开互不影响。"""
+    return Path(__file__).with_name("loadout_state%s.json" % C.SUFFIX)
+
+INV_CONTSEL = ".dialog.inventory .inventory-petals"
+CRAFT_CONTSEL = ".dialog.absorb .inventory-petals"
+
+# ---------- JS ----------
+# 可滚动网格：返回 {cards:[[x,y,idx],...], n:卡片总数, st, maxst, clip:[x0,y0,x1,y1]}
+GRID_JS = """([contsel, csel]) => {
+  const c = document.querySelector(contsel);
+  if (!c) return null;
+  const isSc = (e) => { const cs = getComputedStyle(e); return (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && e.scrollHeight > e.clientHeight + 2; };
+  let sc = c;
+  while (sc && sc !== document.body && !isSc(sc)) sc = sc.parentElement;
+  if (sc === document.body) sc = null;
+  const ce = sc || c;
+  const cr = ce.getBoundingClientRect();
+  const all = [...c.querySelectorAll(csel)].filter(e => e.getBoundingClientRect().width > 10);
+  const cards = [];
+  all.forEach((e, i) => {
+    const r = e.getBoundingClientRect();
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    if (cx >= cr.x && cx <= cr.right && cy >= cr.y && cy <= cr.bottom)
+      cards.push([Math.round(cx), Math.round(cy), i]);
+  });
+  return { cards, n: all.length, st: sc ? sc.scrollTop : -1,
+           maxst: sc ? (sc.scrollHeight - sc.clientHeight) : 0, clip: [cr.x, cr.y, cr.right, cr.bottom] };
+}"""
+
+SCROLL_ABS_JS = """([contsel]) => {
+  const c = document.querySelector(contsel);
+  if (!c) return null;
+  const isSc = (e) => { const cs = getComputedStyle(e); return (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && e.scrollHeight > e.clientHeight + 2; };
+  let sc = c;
+  while (sc && sc !== document.body && !isSc(sc)) sc = sc.parentElement;
+  if (sc === document.body) sc = null;
+  if (sc) sc.scrollTop = 0;
+  return sc ? sc.scrollTop : -1;
+}"""
+
+COUNT_JS = """(contsel) => {
+  const c = document.querySelector(contsel);
+  if (!c) return -1;
+  return [...c.querySelectorAll('.petal2, .item-slot2')].filter(e => e.getBoundingClientRect().width > 10).length;
+}"""
+
+# 把第 idx 张卡片滚到可见并返回中心坐标（scrollIntoView 会自动滚动最近的可滚动祖先）
+CARD_AT_JS = """([contsel, csel, idx]) => {
+  const c = document.querySelector(contsel);
+  if (!c) return null;
+  const all = [...c.querySelectorAll(csel)].filter(e => e.getBoundingClientRect().width > 10);
+  const e = all[idx];
+  if (!e) return null;
+  e.scrollIntoView({ block: 'center', inline: 'center' });
+  const q = e.getBoundingClientRect();
+  const isSc = (z) => { const cs = getComputedStyle(z); return (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && z.scrollHeight > z.clientHeight + 2; };
+  let sc = c;
+  while (sc && sc !== document.body && !isSc(sc)) sc = sc.parentElement;
+  if (sc === document.body) sc = null;
+  const cr = (sc || c).getBoundingClientRect();
+  const cx = q.x + q.width / 2, cy = q.y + q.height / 2;
+  return [Math.round(cx), Math.round(cy), (cx >= cr.x && cx <= cr.right && cy >= cr.y && cy <= cr.bottom)];
+}"""
+
+TOOLTIP_JS = """() => {
+  const t = document.querySelector('.tooltip');
+  if (!t) return null;
+  const r = t.getBoundingClientRect();
+  const cs = getComputedStyle(t);
+  if (r.width < 5 || cs.display === 'none' || parseFloat(cs.opacity) < 0.5) return null;
+  const ne = [...t.children].map(d => (d.getAttribute('stroke') || '').trim()).filter(Boolean);
+  return { name: ne[0] || '', rarity: ne[1] || '', desc: ne[2] || '' };
+}"""
+
+CRAFT_STATE_JS = """() => {
+  const d = document.querySelector('.dialog.absorb');
+  if (!d) return null;
+  const ca = d.querySelector('.craft-area');
+  if (!ca) return null;
+  const slots = [...ca.querySelectorAll('.board-petals .item-slot')].map(e => e.children.length);
+  return {
+    occ: slots.filter(x => x > 0).length,
+    btnOn: !ca.querySelector('.craft-btn').className.includes('disabled'),
+    rate: (ca.querySelector('.rate').getAttribute('stroke') || '').trim(),
+    rarities: (d.querySelector('.inventory-rarities') ? d.querySelector('.inventory-rarities').innerText : '').trim().slice(0, 60),
+  };
+}"""
+
+BOARD_SLOTS_JS = """() => {
+  const d = document.querySelector('.dialog.absorb');
+  if (!d) return [];
+  const ca = d.querySelector('.craft-area');
+  if (!ca) return [];
+  return [...ca.querySelectorAll('.board-petals .item-slot')].filter(e => e.children.length > 0).map(e => {
+    const r = e.getBoundingClientRect();
+    return [Math.round(r.x + r.width / 2), Math.round(r.y + r.height / 2)];
+  });
+}"""
+
+DIALOG_VIS_JS = """(sel) => {
+  const d = document.querySelector(sel);
+  if (!d) return false;
+  const r = d.getBoundingClientRect();
+  return r.width > 10 && r.x >= 0 && r.y >= 0 && r.x < innerWidth && r.y < innerHeight;
+}"""
+
+BUILD_JS = """() => {
+  const rows = document.querySelectorAll('.petal-rows .petals');
+  if (!rows[0]) return { n: 0, filled: 0 };
+  const slots = [...rows[0].querySelectorAll('.petal.slot')];
+  return { n: slots.length, filled: slots.filter(s => s.children.length > 0).length };
+}"""
+
+SET_SEARCH_JS = """(txt) => {
+  const e = document.querySelector('.dialog.absorb .textbox.search');
+  if (!e) return false;
+  const proto = e.tagName === 'INPUT' ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+  if (!desc || !desc.set) return false;
+  desc.set.call(e, txt);
+  e.dispatchEvent(new Event('input', { bubbles: true }));
+  e.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+}"""
+
+
+# Craft 列表当前可见的卡片 rect（用于截图判色）：返回 {items:[[idx,x,y,w,h],...], n, st, maxst, clip}
+CRAFT_VIS_JS = """() => {
+  const c = document.querySelector('.dialog.absorb .inventory-petals');
+  if (!c) return null;
+  const isSc = (e) => { const cs = getComputedStyle(e); return (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && e.scrollHeight > e.clientHeight + 2; };
+  let sc = c;
+  while (sc && sc !== document.body && !isSc(sc)) sc = sc.parentElement;
+  if (sc === document.body) sc = null;
+  const ce = sc || c;
+  const cr = ce.getBoundingClientRect();
+  const all = [...c.querySelectorAll('.item-slot2')].filter(e => e.getBoundingClientRect().width > 10);
+  const out = [];
+  all.forEach((e, i) => {
+    const r = e.getBoundingClientRect();
+    const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+    if (cx >= cr.x && cx <= cr.right && cy >= cr.y && cy <= cr.bottom)
+      out.push([i, Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]);
+  });
+  return { items: out, n: all.length, st: sc ? sc.scrollTop : -1,
+           maxst: sc ? (sc.scrollHeight - sc.clientHeight) : 0, clip: [cr.x, cr.y, cr.right, cr.bottom] };
+}"""
+
+_CDP = {"s": None, "page": None}
+
+
+def _shot(page):
+    """CDP 截图 → BGR ndarray（失败回退 Playwright screenshot）"""
+    try:
+        s = _CDP.get("s")
+        if s is None or _CDP.get("page") is not page:
+            s = page.context.new_cdp_session(page)
+            _CDP["s"] = s
+            _CDP["page"] = page
+        res = s.send("Page.captureScreenshot", {"format": "jpeg", "quality": 85, "optimizeForSpeed": True})
+        arr = np.frombuffer(base64.b64decode(res["data"]), np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is not None:
+            return img
+    except Exception:
+        pass
+    try:
+        raw = page.screenshot(type="jpeg", quality=85)
+        return cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def _slot_kind(img, x, y, w, h, clip=None):
+    """按卡片（可见部分）中部区域的 HSV 饱和度区分：
+       empty=空槽(纯背景) / gray=灰卡(不可合成) / color=彩色卡(可能可合成) / skip=被滚动条裁掉太多看不见。
+    实测（1280x800）：空槽 S≈150 且几乎无方差；灰卡 S≈10~35（深浅不同但都低饱和）；彩色卡 S≈120。
+    列表上下沿的行可能只露出半截 → 只采样与 clip 相交的区域，露太少(<45%)就跳过。"""
+    if img is None:
+        return "color"   # 没有截图 → 退回「全部当彩色」的老路径
+    vx0, vy0, vx1, vy1 = x, y, x + w, y + h
+    if clip:
+        vx0 = max(vx0, int(clip[0]) + 1); vy0 = max(vy0, int(clip[1]) + 1)
+        vx1 = min(vx1, int(clip[2]) - 1); vy1 = min(vy1, int(clip[3]) - 1)
+    if vx1 - vx0 < w * 0.45 or vy1 - vy0 < h * 0.45:
+        return "skip"
+    x0 = int(vx0 + (vx1 - vx0) * 0.16); y0 = int(vy0 + (vy1 - vy0) * 0.16)
+    x1 = int(vx0 + (vx1 - vx0) * 0.84); y1 = int(vy0 + (vy1 - vy0) * 0.84)
+    roi = img[max(0, y0):y1, max(0, x0):x1]
+    if roi.size == 0:
+        return "skip"
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    S = float(hsv[:, :, 1].mean())
+    Ssd = float(hsv[:, :, 1].std())
+    if S > 100 and Ssd < 12:
+        return "empty"
+    return "color" if S > 65 else "gray"
+
+
+def _center(page, sel):
+    return page.evaluate("""(s) => { const e = document.querySelector(s); if (!e) return null; const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }""", sel)
+
+
+def dialog_open(page, sel) -> bool:
+    try:
+        return bool(page.evaluate(DIALOG_VIS_JS, sel))
+    except Exception:
+        return False
+
+
+def close_dialog(page, sel):
+    """点对话框自己的关闭按钮（.close-btn）"""
+    c = page.evaluate("""(s) => { const d = document.querySelector(s); if (!d) return null; const e = d.querySelector('.close-btn'); if (!e) return null; const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }""", sel)
+    if c:
+        page.mouse.click(c[0], c[1])
+        time.sleep(0.35)
+
+
+def cursor_info(page, x, y, prev_key=None, timeout=0.32):
+    """悬停卡片 → 读 tooltip（名称 / 稀有度 / 描述）。polling 直到 tooltip 换成本卡的内容（name|rarity 变化）。"""
+    page.mouse.move(x, y)
+    t0 = time.time()
+    last = None
+    while True:
+        try:
+            info = page.evaluate(TOOLTIP_JS)
+        except Exception:
+            info = None
+        if info and info.get("name"):
+            last = info
+            key = f'{info["name"]}|{info.get("rarity", "")}'
+            if prev_key is None or key != prev_key:
+                return info
+        if time.time() - t0 > timeout:
+            return last
+        time.sleep(0.03)
+
+
+def _key(info):
+    return f'{info.get("name", "")}|{info.get("rarity", "")}'
+
+
+def _current_key(page):
+    """当前屏幕上残留的 tooltip 的 key（用来当 prev_key，强制 hover 等待 tooltip 换成本卡内容，避免读到上一个卡的旧 tooltip）"""
+    try:
+        info = page.evaluate(TOOLTIP_JS)
+    except Exception:
+        info = None
+    return _key(info) if info and info.get("name") else None
+
+
+def _wheel(page, contsel, csel, dy: float):
+    """鼠标放到列表中心用滚轮滚，返回滚动后的 GRID_JS 结果"""
+    g = page.evaluate(GRID_JS, [contsel, csel])
+    if not g:
+        return None
+    x0, y0, x1, y1 = g["clip"]
+    page.mouse.move((x0 + x1) / 2, (y0 + y1) / 2)
+    page.mouse.wheel(0, dy)
+    time.sleep(0.3)
+    return page.evaluate(GRID_JS, [contsel, csel])
+
+
+def _scroll_top(page, contsel):
+    try:
+        page.evaluate(SCROLL_ABS_JS, [contsel])
+    except Exception:
+        pass
+    time.sleep(0.2)
+
+
+# ---------- 1) 清空 build ----------
+def unequip_all(page) -> bool:
+    c = _center(page, ".build-btn.clear-build")
+    if not c:
+        return False
+    page.mouse.click(*c)
+    time.sleep(0.5)
+    return True
+
+
+# ---------- 2) 合成：任意「同稀有度同种 >=5」→ 尝试升一级 ----------
+def _set_search(page, text: str) -> bool:
+    """设置 Craft 面板搜索词。优先 JS 直接写 value + input 事件（快），失败回退键盘输入。"""
+    try:
+        if page.evaluate(SET_SEARCH_JS, text):
+            time.sleep(0.25)
+            return True
+    except Exception:
+        pass
+    sb = _center(page, ".dialog.absorb .textbox.search")
+    if not sb:
+        return False
+    page.mouse.click(*sb)
+    time.sleep(0.12)
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Backspace")
+    if text:
+        page.keyboard.type(text, delay=40)
+    time.sleep(0.55)
+    return True
+
+
+def _unload_board(page, tries: int = 6):
+    """把合成板上剩下的花瓣取下来（点板上格子）"""
+    for _ in range(tries):
+        slots = page.evaluate(BOARD_SLOTS_JS) or []
+        if not slots:
+            return
+        page.mouse.click(*slots[0])
+        time.sleep(0.22)
+
+
+def _open_craft(page):
+    if not dialog_open(page, ".dialog.absorb"):
+        c = _center(page, ".absorb-btn")
+        if not c:
+            return False
+        page.mouse.click(*c)
+        time.sleep(0.75)
+    return dialog_open(page, ".dialog.absorb")
+
+
+# 把鼠标移到这个角落让 tooltip 收起（截图判色前用）
+_PARK = (1272, 692)
+
+
+def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank: int = 2) -> dict:
+    """截图判色 + 滚动扫描 craft 列表的合成流程（不再按物种盲试）。
+
+    · 逐页滚 craft 列表 → CDP 截图 → 对每张可见卡片判色（empty/gray/color）
+    · 只有彩色卡（非灰）才悬停读 名称/稀有度（稀有度剪枝：min_src_rank ≤ rank ≤ max_src_rank）
+    · 点卡上板 → occ==5（btnOn）才点 Craft；失败/成功后取下板上剩余；有新合成 → 从头再滚一波
+    """
+    max_rounds = C.CRAFT_MAX_ROUNDS if max_rounds is None else max_rounds
+    res = {"attempts": 0, "log": [], "rate": "", "waves": 0, "pages": 0, "colored": 0, "skipped": []}
+    t_all = time.time()
+    if not _open_craft(page):
+        return res
+    _set_search(page, "")
+    _unload_board(page)
+    skipped = set()
+    done = False
+    for wave in range(6):
+        if done:
+            break
+        res["waves"] += 1
+        _scroll_top(page, CRAFT_CONTSEL)
+        crafted = False
+        for pi in range(14):
+            g = page.evaluate(CRAFT_VIS_JS)
+            if not g or not g.get("items"):
+                break
+            res["pages"] += 1
+            try:
+                page.mouse.move(*_PARK)   # 先收掉残留 tooltip，避免盖住卡片影响判色
+                time.sleep(0.08)
+            except Exception:
+                pass
+            img = _shot(page)
+            colors = []
+            cnt = {"empty": 0, "gray": 0, "skip": 0}
+            for (idx, x, y, w, h) in g["items"]:
+                k = _slot_kind(img, x, y, w, h, g.get("clip"))
+                if k == "color":
+                    colors.append((idx, x, y, w, h))
+                else:
+                    cnt[k] = cnt.get(k, 0) + 1
+            LOG.info("[craft] 页%d st=%s 可见%d 灰%d 空%d 裁掉%d → 彩卡%d", pi, g["st"], len(g["items"]),
+                     cnt.get("gray", 0), cnt.get("empty", 0), cnt.get("skip", 0), len(colors))
+            res["colored"] += len(colors)
+            prev = _current_key(page)
+            for (idx, x, y, w, h) in colors:
+                cx, cy = x + w // 2, y + h // 2
+                try:
+                    page.mouse.move(cx, cy)
+                except Exception:
+                    pass
+                time.sleep(0.06)
+                info = cursor_info(page, cx, cy, prev_key=prev)
+                if not (info and info.get("name")):
+                    continue
+                prev = _key(info)
+                name, rarity = info["name"], info["rarity"]
+                if name in C.LOADOUT_AVOID:
+                    continue
+                rr = _rrank(rarity)
+                if rr < min_src_rank or rr > max_src_rank:
+                    if (name, rarity) not in skipped:
+                        skipped.add((name, rarity))
+                        res["skipped"].append(f"{rarity}:{name}")
+                        res["log"].append(f"跳过 {rarity}:{name}（稀有度剪枝，持高分档 {C.RARITY_ORDER[min_src_rank]} 起）")
+                    continue
+                if res["attempts"] >= max_rounds:
+                    done = True
+                    break
+                page.mouse.click(cx, cy)
+                time.sleep(0.28)
+                st = page.evaluate(CRAFT_STATE_JS) or {}
+                res["rate"] = st.get("rate", res["rate"])
+                if not st.get("btnOn"):
+                    if (name, rarity) not in skipped:
+                        skipped.add((name, rarity))
+                        res["log"].append(f"{rarity}:{name} 是彩卡但 occ={st.get('occ')} <5 → 跳过")
+                    _unload_board(page)
+                    continue
+                cb = _center(page, ".dialog.absorb .craft-btn")
+                if not cb:
+                    _unload_board(page)
+                    continue
+                page.mouse.click(*cb)
+                res["attempts"] += 1
+                time.sleep(1.35)
+                st2 = page.evaluate(CRAFT_STATE_JS) or {}
+                res["log"].append(f"{rarity}:{name} 第{res['attempts']}次（{st.get('rate')}）→ occ={st2.get('occ')} btnOn={st2.get('btnOn')}")
+                LOG.info("[craft] %s:%s 第 %d 次合成（%s）→ occ=%s btnOn=%s",
+                         rarity, name, res["attempts"], st.get("rate"), st2.get("occ"), st2.get("btnOn"))
+                if st2.get("occ", 0) > 0:
+                    _unload_board(page)
+                crafted = True
+                break   # 列表已变 → 重头再来一波
+            if crafted:
+                break
+            if g["st"] >= g["maxst"] - 1:
+                break
+            g2 = _wheel(page, CRAFT_CONTSEL, ".item-slot2", 170.0)
+            if not g2 or g2["st"] <= g["st"]:
+                break
+        if not crafted:
+            break
+    _unload_board(page)
+    LOG.info("[craft] 完成：合成 %d 次，%d 波 %d 页，彩卡 %d 张，用时 %.1fs",
+             res["attempts"], res["waves"], res["pages"], res["colored"], time.time() - t_all)
+    return res
+
+
+# ---------- 3) 装配 ----------
+def _is_egg(name: str) -> bool:
+    return name.lower().endswith("egg")
+
+
+def _is_heal(info: dict) -> bool:
+    d = (info.get("desc") or "").lower()
+    return any(k in d for k in C.HEAL_KEYWORDS)
+
+
+def _rrank(rarity: str) -> int:
+    try:
+        return C.RARITY_ORDER.index(rarity)
+    except ValueError:
+        return -1
+
+
+def _scan_inventory(page):
+    """滚轮滚动 + 悬停 tooltip，读全背包卡片。返回 ([{idx,name,rarity,desc}], DOM 卡片总数)。"""
+    _scroll_top(page, INV_CONTSEL)
+    by_idx = {}
+    n = 0
+    prev = _current_key(page)
+    for _ in range(6):
+        g = page.evaluate(GRID_JS, [INV_CONTSEL, ".petal2"])
+        if not g:
+            break
+        n = g["n"]
+        for (x, y, idx) in g["cards"]:
+            if idx in by_idx:
+                continue
+            info = cursor_info(page, x, y, prev_key=prev)
+            if not (info and info.get("name")):
+                page.mouse.move(x + 2, y + 2)
+                info = cursor_info(page, x, y, prev_key=prev, timeout=0.45)
+            if info and info.get("name"):
+                by_idx[idx] = {"idx": idx, "name": info["name"], "rarity": info["rarity"], "desc": info.get("desc", "")}
+                prev = _key(info)
+        if g["st"] >= g["maxst"] - 1:
+            break
+        g2 = _wheel(page, INV_CONTSEL, ".petal2", 160)
+        if not g2 or g2["st"] <= g["st"]:
+            break
+    _scroll_top(page, INV_CONTSEL)
+    return [by_idx[i] for i in sorted(by_idx)], n
+
+
+def _pref(name: str) -> int:
+    try:
+        return C.LOADOUT_PREFER.index(name)
+    except ValueError:
+        return 99
+
+
+def _pick_next(infos, equipped):
+    """按策略从当前背包信息里选出下一张要装的卡（None=不再装）
+
+    equipped: 已装的 info dict 列表 [{name,rarity,desc}, ...]
+    0) 持有高稀有度剪枝：持有最高稀有度 k → 不再装配 rank < k-1 的花瓣（持 Epic 不装 Unusual，持 Legendary 不装 Rare…）
+       （例外：若允许档位里没有任何回血花瓣，而低档位有，则仍装一个低档回血花瓣——满足「至少 1 个回血」）
+    1) 还没有回血/护盾花瓣 → 先装一个
+    2) 其余按 稀有度从高到低 → 尽量不重复（已装过的名字排后面）→ 非蛋优先 → LOADOUT_PREFER
+    3) 宠物蛋最多 1 个；LOADOUT_AVOID 永不主动装（Pollen 毒雾伤自己）
+    """
+    infos = [i for i in infos if i["name"] not in C.LOADOUT_AVOID]
+    slots_left = C.LOADOUT_SLOTS - len(equipped)
+    if slots_left <= 0:
+        return None
+    held_max = max((_rrank(i["rarity"]) for i in infos), default=-1)
+    floor = held_max - 1          # 允许装配的最低稀有度 rank
+    allowed = [i for i in infos if _rrank(i["rarity"]) >= floor]
+    eq_names = {e["name"] for e in equipped}
+    eg_count = sum(1 for e in equipped if _is_egg(e["name"]))
+    have_heal = any(_is_heal(e) for e in equipped)
+
+    def key(i):
+        dup = 1 if i["name"] in eq_names else 0
+        return (-_rrank(i["rarity"]), dup, 1 if _is_egg(i["name"]) else 0, _pref(i["name"]))
+
+    if not have_heal:
+        heal = [i for i in allowed if _is_heal(i)]
+        if not heal and floor > 0:
+            heal = [i for i in infos if _is_heal(i)]   # 例外：低档位回血花瓣
+        if heal:
+            return sorted(heal, key=key)[0]
+    cand = [i for i in allowed if not (_is_egg(i["name"]) and eg_count >= 1)]
+    if not cand:
+        return None
+    return sorted(cand, key=key)[0]
+
+
+def _click_inv_index(page, idx):
+    """把第 idx 张背包卡滚到可见并点击；返回 True/False"""
+    for _ in range(4):
+        r = page.evaluate(CARD_AT_JS, [INV_CONTSEL, ".petal2", idx])
+        if not r:
+            return False
+        time.sleep(0.12)
+        if r[2]:
+            page.mouse.click(r[0], r[1])
+            return True
+        r = page.evaluate(CARD_AT_JS, [INV_CONTSEL, ".petal2", idx])
+        if r and r[2]:
+            page.mouse.click(r[0], r[1])
+            return True
+    return False
+
+
+def equip_by_policy(page, infos=None) -> dict:
+    """逐张点选装配（点击卡片 = 装到下一个空槽）。
+
+    用 DOM index 定位卡片（点击前 scrollIntoView 滚到可见），点击后按 DOM 卡片数量同步索引：
+      · 数量不变 → 同一摞还有剩余，索引不变
+      · 少 1 张  → 该摞被拿完，后面的索引 -1
+      · 其他     → 全量重扫
+    """
+    out = {"scanned": 0, "equipped": [], "filled": 0, "heal": []}
+    if not dialog_open(page, ".dialog.inventory"):
+        c = _center(page, ".inventory-btn")
+        if not c:
+            return out
+        page.mouse.click(*c)
+        time.sleep(0.8)
+    if infos is None:
+        _t = time.time()
+        infos, n = _scan_inventory(page)
+        LOG.info("[equip] 扫描 %d/%d 张卡片用时 %.1fs", len(infos), n, time.time() - _t)
+    out["scanned"] = len(infos)
+    by_index = {i["idx"]: i for i in infos}
+    n_dom = page.evaluate(COUNT_JS, INV_CONTSEL)
+    eq_items = []
+    for _ in range(C.LOADOUT_SLOTS + 4):
+        if len(eq_items) >= C.LOADOUT_SLOTS:
+            break
+        pool = [by_index[k] for k in sorted(by_index)]
+        info = _pick_next(pool, eq_items)
+        if info is None:
+            break
+        t_it = time.time()
+        idx = info["idx"]
+        # 先把鼠标移开（收掉上一张卡的 tooltip），再滚到目标卡悬停核对（防鼠标刚好停在同一位置读旧 tooltip）
+        try:
+            page.mouse.move(*_PARK)
+            time.sleep(0.05)
+        except Exception:
+            pass
+        # 点击前悬停核对这张卡确实是目标（防索引错位）
+        r = page.evaluate(CARD_AT_JS, [INV_CONTSEL, ".petal2", idx])
+        verify = None
+        if r and r[2]:
+            time.sleep(0.15)
+            verify = cursor_info(page, r[0], r[1], prev_key=_current_key(page))
+            if not verify or verify.get("name") != info["name"] or verify.get("rarity") != info["rarity"]:
+                time.sleep(0.1)
+                verify = cursor_info(page, r[0], r[1], prev_key=_current_key(page), timeout=0.4)
+        if not verify or verify.get("name") != info["name"] or verify.get("rarity") != info["rarity"]:
+            LOG.info("[equip] 校验不符：期望 %s:%s @%s，实际 %s → 重扫", info["rarity"], info["name"], idx,
+                     None if not verify else f'{verify.get("rarity")}:{verify.get("name")}')
+            how = "重扫"
+            infos, _ = _scan_inventory(page)
+            by_index = {i["idx"]: i for i in infos}
+            n_dom = page.evaluate(COUNT_JS, INV_CONTSEL)
+            out["scanned"] = max(out["scanned"], len(infos))
+            info2 = _pick_next([by_index[k] for k in sorted(by_index)], eq_items)
+            if info2 is None:
+                break
+            info = info2
+            idx = info["idx"]
+        if not _click_inv_index(page, idx):
+            LOG.warning("[equip] 找不到索引 %s 的卡片（%s:%s）", idx, info["rarity"], info["name"])
+            break
+        time.sleep(0.35)
+        eq_items.append({"name": info["name"], "rarity": info["rarity"], "desc": info.get("desc", "")})
+        out["equipped"] = [f'{e["rarity"]}:{e["name"]}' for e in eq_items]
+        n_new = page.evaluate(COUNT_JS, INV_CONTSEL)
+        if n_new == n_dom:
+            how = "同摞"
+        elif n_new == n_dom - 1:
+            how = "前移"
+            nb = {}
+            for k, v in by_index.items():
+                if k == idx:
+                    continue
+                nk = k if k < idx else k - 1
+                v2 = dict(v)
+                v2["idx"] = nk          # 同步卡片 dict 里的 idx（之前漏了这步 → 后续按旧 idx 点错卡）
+                nb[nk] = v2
+            by_index = nb
+        else:
+            how = "重扫"
+            infos, _ = _scan_inventory(page)
+            by_index = {i["idx"]: i for i in infos}
+            out["scanned"] = max(out["scanned"], len(infos))
+        n_dom = n_new
+        LOG.info("[equip] 点击 %s 后 %s（DOM %d 张）用时 %.1fs", out["equipped"][-1], how, n_dom, time.time() - t_it)
+    out["filled"] = page.evaluate(BUILD_JS).get("filled", 0)
+    out["heal"] = [f'{e["rarity"]}:{e["name"]}' for e in eq_items if _is_heal(e)]
+    return out
+
+
+# ---------- 状态持久化（给 brain 算威胁豁免） ----------
+def save_state(data: dict):
+    try:
+        state_path().write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        LOG.warning("[loadout] 写状态失败：%s", repr(e)[:120])
+
+
+def load_state() -> dict:
+    try:
+        p = state_path()
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+# ---------- 总流程 ----------
+def manage_loadout(page, craft: bool = True) -> dict:
+    """Clear 卸下全部 → 滚动扫描背包一次 → 合成（任意同种 ≥5）→ 按策略装配。"""
+    res = {}
+    try:
+        res["cleared"] = unequip_all(page)
+        LOG.info("[loadout] Clear 后 build filled=%s", page.evaluate(BUILD_JS).get("filled"))
+        if not dialog_open(page, ".dialog.inventory"):
+            ib = _center(page, ".inventory-btn")
+            if ib:
+                page.mouse.click(*ib)
+                time.sleep(0.8)
+        infos0 = None
+        if dialog_open(page, ".dialog.inventory"):
+            infos0, n0 = _scan_inventory(page)
+            LOG.info("[loadout] 背包扫描：%d/%d 张卡片", len(infos0), n0)
+            close_dialog(page, ".dialog.inventory")
+        attempts = 0
+        if craft and infos0:
+            # 稀有度剪枝：持有最高稀有度 k → 只合成来源 rank ≥ k-2 的（持 Epic 不合成 Common，持 Legendary 不合成 Unusual…）
+            held_max = max((_rrank(i["rarity"]) for i in infos0), default=0)
+            cands = [i for i in infos0 if _rrank(i["rarity"]) >= held_max - 2 and i["name"] not in C.LOADOUT_AVOID]
+            min_src = max(0, held_max - 2)
+            max_src = max((_rrank(r) for r in C.CRAFT_SOURCES), default=2)
+            LOG.info("[craft] 持有最高稀有度=%s → 来源允许 rank %d..%d；候选 %d 张",
+                     C.RARITY_ORDER[held_max] if 0 <= held_max < len(C.RARITY_ORDER) else held_max,
+                     min_src, max_src, len(cands))
+            res["craft"] = craft_all(page, min_src_rank=min_src, max_src_rank=max_src)
+            attempts = res["craft"].get("attempts", 0)
+            close_dialog(page, ".dialog.absorb")
+        if attempts > 0 or infos0 is None:
+            res["equip"] = equip_by_policy(page)
+        else:
+            res["equip"] = equip_by_policy(page, infos0)
+        close_dialog(page, ".dialog.inventory")
+    except Exception as e:
+        LOG.warning("[loadout] 异常：%s", repr(e)[:160])
+        res["error"] = repr(e)[:160]
+    try:
+        save_state({
+            "ts": time.time(),
+            "equipped": res.get("equip", {}).get("equipped", []),
+            "heal": res.get("equip", {}).get("heal", []),
+            "craft": res.get("craft", {}),
+        })
+    except Exception:
+        pass
+    return res
