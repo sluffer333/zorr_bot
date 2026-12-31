@@ -1,9 +1,9 @@
 """主程序：zorr.pro 野外自动打怪机器人（Playwright + 截图视觉识别）。
 
-用法：
-    python run_bot.py --seconds 180               # 弹出浏览器窗口，打 180 秒
-    python run_bot.py --seconds 0 --background    # 挂后台一直打（Ctrl+C 停）
-    python run_bot.py --seconds 0 --background --domain 备用域名   # 在另一个域名上开另一个号，可并行多开
+用法（在本文件夹里）：
+    python run_bot.py --seconds 120
+    python run_bot.py --seconds 0 --headless --domain 备用域名A
+    python run_bot.py --domain 备用域名B --background --seconds 0
 
 流程：开会话 → 进游戏 → 循环{ 引导处理 → 截图 → 视觉分析 → 状态机决策 → 合成鼠标 } → 退出。
 """
@@ -316,6 +316,13 @@ def main():
     if gear_every is None:
         gear_every = 0 if args.gear_on_death == 0 else C.GEAR_EVERY_DEATHS
     LOG.info("死亡整理节奏：每死 %d 次整理一次（0=关闭）", gear_every)
+    _ap, _ac = C.mem_info()
+    if _ac is not None:
+        LOG.info("系统内存：可用物理 %s MB，可提交(commit)余量 %d MB（每个浏览器实例约需 600~800MB）", _ap, _ac)
+        if _ac < C.LOW_MEM_WARN_MB:
+            LOG.warning("可提交内存余量只剩 %d MB → 浏览器可能起不来 / 帧率卡死 / 多开失败。"
+                        "请关掉一些程序，或把 Windows 虚拟内存调大（系统属性→高级→性能设置→高级→虚拟内存→更改→勾选“自动管理所有驱动器的分页文件大小”）",
+                        _ac)
 
     sess = GameSession(headed=not args.headless, nick=args.nick, background=args.background)
     vision = Vision()
@@ -332,7 +339,22 @@ def main():
     nav = minimap.MinimapNav()
 
     LOG.info("启动浏览器会话…")
-    sess.start()
+    try:
+        sess.start()
+    except KeyboardInterrupt:
+        LOG.info("启动阶段收到中断，退出…")
+        try:
+            sess.close()
+        except Exception:
+            pass
+        return
+    except Exception as e:
+        LOG.error("启动失败：%s", e)
+        try:
+            sess.close()
+        except Exception:
+            pass
+        return
     LOG.info("已进入游戏。开始运行 %.0f 秒（Ctrl+C 停止）", args.seconds)
 
     t0 = time.time()
@@ -343,6 +365,7 @@ def main():
     last_state = None
     hp_hist = deque(maxlen=3)
     stats = {"kills_marks": 0, "deaths": 0, "frames": 0, "attack": 0}
+    bad_frames = 0
     try:
         while time.time() - t0 < args.seconds:
             loop_t = time.time()
@@ -419,11 +442,21 @@ def main():
             try:
                 frame = sess.screenshot()
                 if frame is None:
+                    bad_frames += 1
+                    if bad_frames >= C.MAX_BAD_FRAMES:
+                        raise RuntimeError("连续 %d 帧拿不到画面：通常是内存不够（可提交内存耗尽）导致截图/解码失败。"
+                                           "关掉其他程序或调大虚拟内存后再试；单个实例也失败的话先单独跑一次看看" % bad_frames)
                     time.sleep(0.2)
                     continue
                 view = vision.analyze(frame, dead_hint=dead)
+                bad_frames = 0
+            except RuntimeError:
+                raise
             except Exception as e:   # 内存抖动/解码失败等：不让主循环崩，稍后重试
-                LOG.warning("视觉帧处理失败，跳过：%s", repr(e)[:160])
+                bad_frames += 1
+                LOG.warning("视觉帧处理失败（连续 %d 次），跳过：%s", bad_frames, repr(e)[:160])
+                if bad_frames >= C.MAX_BAD_FRAMES:
+                    raise RuntimeError("连续 %d 帧视觉处理失败：多半是内存不足（可提交内存耗尽）" % bad_frames)
                 time.sleep(0.25)
                 continue
             # HP 取最近 3 帧中位数，抗遮挡抖动
@@ -477,6 +510,8 @@ def main():
                 gc.collect()
     except KeyboardInterrupt:
         LOG.info("收到中断，退出…")
+    except Exception as e:
+        LOG.error("运行中断：%s", e)
     finally:
         try:
             sess.release_attack()

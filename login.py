@@ -30,20 +30,33 @@ def main():
 
     print("游戏域名：%s" % C.DOMAIN)
     print("profile 目录：%s" % C.PROFILE_DIR)
+    _ap, _ac = C.mem_info()
+    if _ac is not None:
+        print("系统可提交内存余量：%d MB（可用物理 %s MB）" % (_ac, _ap))
+        if _ac < C.LOW_MEM_WARN_MB:
+            print("  ⚠ 内存很紧张：浏览器窗口可能打不开 / 卡死（登录窗口比后台打怪更吃内存）。"
+                  "建议先关掉一些程序，或把 Windows 虚拟内存调大后再开")
     print("正在打开浏览器窗口…")
+    sys.stdout.flush()
 
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=str(C.PROFILE_DIR),
-            headless=False,
-            viewport={"width": C.W, "height": C.H},
-            args=list(LAUNCH_ARGS),
-        )
+        try:
+            ctx = pw.chromium.launch_persistent_context(
+                user_data_dir=str(C.PROFILE_DIR),
+                headless=False,
+                viewport={"width": C.W, "height": C.H},
+                args=list(LAUNCH_ARGS),
+            )
+        except Exception as e:
+            print("打开浏览器失败：%s" % repr(e)[:200])
+            print("常见原因：① 内存不足（关些程序/调大虚拟内存）；② 该域名的机器人 run_bot.py 正在运行（先停掉它，同一个 profile 不能同时开两个浏览器）")
+            return
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         try:
-            page.goto("https://%s/" % C.DOMAIN, wait_until="domcontentloaded", timeout=60000)
+            # commit 只管把请求发出去（不用等整页资源，备用域名要几十秒才下完）；页面会在窗口里自己慢慢加载
+            page.goto("https://%s/" % C.DOMAIN, wait_until="commit", timeout=45000)
         except Exception as e:
             print("打开页面失败（不影响登录，可在窗口里自己刷新/重新打开）：%s" % repr(e)[:120])
 

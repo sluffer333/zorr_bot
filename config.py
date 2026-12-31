@@ -1,7 +1,7 @@
 """全局配置：分辨率、颜色表、HUD 遮挡区、可调参数。"""
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent          # 本脚本所在文件夹（发行版自包含）
+ROOT = Path(__file__).resolve().parent
 PROFILE_DIR = ROOT / "profile"
 SCREENSHOT_DIR = ROOT / "screenshots"
 DEBUG_DIR = ROOT / "debug"
@@ -145,6 +145,45 @@ ORBIT_RADIAL_GAIN = 28.0     # 距离误差 → 径向权重换算（误差 28px
 ORBIT_WALL_CHECK = 90        # 切向方向这么远内有墙 → 换绕行方向(px)
 ORBIT_FLIP_COOLDOWN = 1.2    # 换绕行方向的最小间隔(s)，防左右来回翻
 ORBIT_CHASE_TANGENT = 0.45   # 追怪时的切向分量（螺旋靠近，不正面冲）
+# ---------- v1.1.2 启动 / 慢镜像域名（备用域名走 Cloudflare，首屏加载实测要 40~60s，偶尔会卡死） ----------
+STARTUP_TIMEOUT = 150.0      # 打开游戏首页的总等待上限(s)：轮询就绪，卡住会自动重新导航
+STARTUP_RENAV_AFTER = 35.0   # 开始加载后多久还没就绪 → 重新导航一次(s)
+STARTUP_GOTO_TIMEOUT = 25.0  # 单次 goto(wait_until="commit") 的超时(s)
+STARTUP_ENTER_TIMEOUT = 45.0 # 页面就绪后等 .play-btn / 进入游戏的最长时间(s)
+# ---------- v1.1.2 内存不足保护（实测每个浏览器实例约 600~800MB commit；本机 pagefile 只有 1GB 且写满时第二个实例直接 MemoryError） ----------
+LOW_MEM_WARN_MB = 900        # 可提交(commit)余量低于这个值 → 启动时打警告
+MAX_BAD_FRAMES = 30          # 连续这么多帧拿不到截图/解码失败 → 判定内存不足，报错退出（不再静默 0 帧空转）
+
+
+def mem_info():
+    """返回 (可用物理内存MB, 可提交(commit)余量MB)；Windows 用 GlobalMemoryStatusEx，其它平台读 /proc/meminfo；读不到给 (None, None)。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MS(ctypes.Structure):
+            _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+        m = _MS()
+        m.dwLength = ctypes.sizeof(_MS)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            return int(m.ullAvailPhys // (1024 * 1024)), int(m.ullAvailPageFile // (1024 * 1024))
+    except Exception:
+        pass
+    try:
+        d = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                d[k] = int(v.split()[0]) // 1024
+        return d.get("MemAvailable"), None
+    except Exception:
+        pass
+    return None, None
 MOVE_RADIUS = 240           # 鼠标相对屏幕中心的最大偏移
 CLAMP = (300, 190, 1000, 615)   # 鼠标允许落点范围 (x0,y0,x1,y1)，避开 HUD
 MAX_TARGET_DIST = 520       # 超过该距离的怪不追

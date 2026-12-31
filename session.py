@@ -1,5 +1,6 @@
 """会话层：管理 Playwright 浏览器、进游戏、读 DOM 状态、合成鼠标事件、截图。"""
 import base64
+import logging
 import time
 from typing import Optional
 
@@ -8,6 +9,8 @@ import numpy as np
 from playwright.sync_api import sync_playwright
 
 import config as C
+
+LOG = logging.getLogger("bot")
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -51,6 +54,17 @@ VIS_JS = """(sel) => {
   return [r.x + r.width / 2, r.y + r.height / 2, r.x, r.y, r.width, r.height];
 }"""
 
+# v1.1.2：页面是否已经「能玩了」——文档解析完、Loading 遮罩消失、看得到 Play 按钮（或已经在游戏里）
+GAME_READY_JS = """() => {
+  const vis = (s) => { const e = document.querySelector(s); if (!e) return false;
+     const cs = getComputedStyle(e);
+     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+     const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
+  if (document.readyState === 'loading') return false;
+  if (vis('.loader')) return false;
+  return vis('.play-btn') || document.querySelectorAll('.petal-rows .petals .petal').length > 0;
+}"""
+
 
 class GameSession:
     def __init__(self, headed: bool = True, nick: str = C.NICK, background: bool = False):
@@ -68,18 +82,69 @@ class GameSession:
     def start(self):
         self._pw = sync_playwright().start()
         args = list(LAUNCH_ARGS) + (BACKGROUND_ARGS if (self.background and self.headed) else [])
-        self.ctx = self._pw.chromium.launch_persistent_context(
-            user_data_dir=str(C.PROFILE_DIR), headless=not self.headed,
-            viewport={"width": C.W, "height": C.H}, args=args,
-        )
-        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
-        self.page.goto("https://%s/" % C.DOMAIN, wait_until="domcontentloaded", timeout=60000)
+        _ap, _ac = C.mem_info()
+        if _ac is not None:
+            LOG.info("[start] 启动前可提交内存余量 %d MB（可用物理 %s MB）", _ac, _ap)
         try:
-            self.page.wait_for_selector(".loader", state="hidden", timeout=45000)
+            self.ctx = self._pw.chromium.launch_persistent_context(
+                user_data_dir=str(C.PROFILE_DIR), headless=not self.headed,
+                viewport={"width": C.W, "height": C.H}, args=args,
+            )
+        except Exception as e:
+            if isinstance(e, MemoryError) or "memory" in repr(e).lower() or "commit" in repr(e).lower():
+                raise RuntimeError("启动浏览器失败：内存不足（%s）。请关掉其他程序，或把 Windows 虚拟内存调大（系统属性→高级→性能→虚拟内存→系统管理）后再多开"
+                                   % repr(e)[:110])
+            raise
+        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+        self.open_game()
+        try:
+            if not self.enter_game(timeout=C.STARTUP_ENTER_TIMEOUT):
+                LOG.warning("[start] 等了 %.0fs 还没见到 Play 按钮 / 进游戏（页面可能还在加载）", C.STARTUP_ENTER_TIMEOUT)
+        except Exception as e:
+            LOG.warning("[start] enter_game 异常（不影响，主循环会再点）：%s", repr(e)[:120])
+
+    def _game_ready(self) -> bool:
+        try:
+            return bool(self.page.evaluate(GAME_READY_JS))
         except Exception:
-            pass
-        time.sleep(1.2)
-        self.enter_game()
+            return False
+
+    def open_game(self, timeout: float = None):
+        """打开游戏首页（v1.1.2 修「备用域名多开不了」）：
+        - 原来的 goto(wait_until="domcontentloaded", timeout=60s) 在 Cloudflare 前置的备用域名上经常超时崩溃
+          （实测 petalstudy.com 在 Chromium 里：13s 才开始收包、41s 才 readyState=complete）→ 改成 goto(commit) 只管发出请求，
+          之后轮询 _game_ready() 直到能玩（总上限 STARTUP_TIMEOUT，默认 150s）；
+        - 单次 goto 超时/报错或开始加载后 STARTUP_RENAV_AFTER 秒仍没就绪 → 自动重新导航（最多不限次数，受总超时约束）；
+        - 总超时仍不行 → 抛 RuntimeError 并说明是域名太慢/被墙。"""
+        timeout = C.STARTUP_TIMEOUT if timeout is None else timeout
+        url = "https://%s/" % C.DOMAIN
+        t0 = time.time()
+        tries = 0
+        last_nav = 0.0
+        need_nav = True
+        while time.time() - t0 < timeout:
+            if need_nav:
+                tries += 1
+                need_nav = False
+                last_nav = time.time()
+                try:
+                    self.page.goto(url, wait_until="commit", timeout=int(C.STARTUP_GOTO_TIMEOUT * 1000))
+                    LOG.info("[start] 正在加载 %s（第 %d 次）…", url, tries)
+                except Exception as e:
+                    LOG.warning("[start] 打开 %s 失败/超时（第 %d 次，%.0fs）：%s", url, tries, time.time() - t0, repr(e)[:110])
+                    time.sleep(1.0)
+                    need_nav = True
+                    continue
+            if self._game_ready():
+                LOG.info("[start] 页面就绪，用时 %.1fs（第 %d 次加载）", time.time() - t0, tries)
+                time.sleep(0.8)
+                return True
+            if time.time() - last_nav > C.STARTUP_RENAV_AFTER:
+                LOG.warning("[start] 已经 %.0fs 还没加载完（备用域名较慢或卡住）→ 重新导航", time.time() - last_nav)
+                need_nav = True
+            time.sleep(0.4)
+        raise RuntimeError("打开 https://%s/ 超时（%.0fs）：这个域名太慢或被墙，换一个备用域名 / 稍后再试"
+                           % (C.DOMAIN, timeout))
 
     def enter_game(self, timeout: float = 25.0):
         t0 = time.time()
