@@ -109,6 +109,16 @@ class Brain:
         self.wall_hits = []          # 撞墙重选方向的时间戳（6s 内 3 次 → 判定在死角打转 → 转 90° deep_dir）
         self.orbit_sign = 1
         self.orbit_next = 0.0
+        # ---- v1.1：绕着打（自适应绕怪半径 / 命中 & 受击反馈）+ 掉落稀有度下限 ----
+        self.standoff = None          # 当前目标的绕怪半径(px)：锁定时按目标稀有度初始化，之后自适应
+        self.standoff_base = C.ORBIT_RADIUS
+        self.orbit_hit_t = 0.0        # 上一次看到「目标掉血（=打到了）」的时间
+        self.orbit_flip_t = 0.0       # 上一次换绕行方向的时间
+        self._tgt_hp = None           # 上一帧锁定的目标的血条比例（None=满血）
+        self._prev_hp = None          # 上一帧自己的血量（判「被怪打到」）
+        self.hit_events = 0           # 绕怪时被怪打到的次数（日志用）
+        self.hold_max_rank = -1       # 持有（装配+背包）最高稀有度 rank
+        self.loot_min_rank = 0        # 掉落下限：rank < 该值的掉落不捡（持有 a → 不捡 ≤a-2）
         # ---- v1.8：深入地图 > 打怪 / 卡住自救 ----
         self.main_rarity = None      # 主装备稀有度（5 个同稀有度规则里的 a；否则装配里出现最多的稀有度）
         self.depth_latched = True    # True=「还在往深处赶路」阶段（要卡打怪门槛）；到达最深处 → False
@@ -119,12 +129,19 @@ class Brain:
         self.last_stuck_note = ""
 
     # ---------- 装配 → 攻击/威胁集合 ----------
-    def set_equipped(self, equipped):
-        """equipped: ['Unusual:Basic', ...] 或 ['Unusual', ...]；空列表 → 只打基础稀有度。"""
+    def set_equipped(self, equipped, held_max=None):
+        """equipped: ['Unusual:Basic', ...] 或 ['Unusual', ...]；空列表 → 只打基础稀有度。
+        held_max（可选）: 背包+装配里持有的最高稀有度名（来自 loadout 整理结果）；
+        持有最高稀有度 a → 不捡 rank ≤ a-2 的掉落（self.loot_min_rank = a-1）。"""
         rars = []
         for e in equipped or []:
             rars.append(e.split(":", 1)[0] if isinstance(e, str) and ":" in e else e)
         self.gear_rarities = [r for r in rars if r in _RANK]
+        held = max((_RANK[r] for r in self.gear_rarities), default=-1)
+        if held_max in _RANK:
+            held = max(held, _RANK[held_max])
+        self.hold_max_rank = held
+        self.loot_min_rank = max(0, held - (C.OWNED_SKIP_BELOW - 1)) if held >= C.OWNED_SKIP_BELOW else 0
         rule = equip_rule(self.gear_rarities)
         if rule:
             self.rank_a = rule["a"]
@@ -233,6 +250,37 @@ class Brain:
         self.escape_until = 0.0
         self.roam_next = 0.0
         self.detour_until = 0.0
+        self.standoff = None
+        self._tgt_hp = None
+        self._prev_hp = None
+
+    # ---------- v1.1：掉落稀有度下限 / 自适应绕怪 ----------
+    def _drop_ok(self, dr) -> bool:
+        """持有最高稀有度 a → 不捡 rank ≤ a-2 的掉落；未知种类（如小写 kind）不滤；绿色气泡按 Common 算。"""
+        if self.loot_min_rank <= 0:
+            return True
+        rk = 0 if getattr(dr, "kind", "") == "bubble" else _RANK.get(getattr(dr, "kind", ""), -1)
+        if rk < 0:
+            return True
+        return rk >= self.loot_min_rank
+
+    @staticmethod
+    def _orbit_base(rarity: str) -> float:
+        return float(C.ORBIT_RADIUS + C.ORBIT_RADIUS_EXTRA.get(rarity, C.ORBIT_RADIUS_EXTRA.get("unknown", 0)))
+
+    def _start_orbit(self, view, tgt, now):
+        """锁定新目标：初始化自适应绕怪半径 + 固定绕行方向（挑切向更空的一侧，之后只有被墙堵/被打到才换边）。"""
+        self.standoff_base = self._orbit_base(tgt.rarity)
+        self.standoff = self.standoff_base
+        self.orbit_hit_t = now
+        self._tgt_hp = tgt.hp
+        self.orbit_flip_t = now
+        d = self._dist(C.CX, C.CY, tgt.x, tgt.y) or 1.0
+        ux, uy = (tgt.x - C.CX) / d, (tgt.y - C.CY) / d
+        tx, ty = -uy, ux
+        fr_p = self._free_dist(view, tx, ty, max_dist=float(C.ORBIT_WALL_CHECK), n=6)
+        fr_m = self._free_dist(view, -tx, -ty, max_dist=float(C.ORBIT_WALL_CHECK), n=6)
+        self.orbit_sign = 1 if fr_p >= fr_m else -1
 
     # ---------- 小地图导航（v1.7） ----------
     def set_nav(self, dirv, now, arrived=False, depth=0.0, dist_px=-1):
@@ -284,6 +332,9 @@ class Brain:
         if view.dead:
             self.target = None
             return Action("dead", cx, cy, False)
+
+        prev_hp = self._prev_hp        # v1.1：上一帧血量（这一帧掉血 = 被怪打到）
+        self._prev_hp = view.player_hp
 
         mobs = view.mobs
         farm, ignore = self.effective_sets(view)
@@ -414,15 +465,21 @@ class Brain:
             d = self._dist(cx, cy, tgt.x, tgt.y)
             if self.target is None:
                 self.target = {"x": tgt.x, "y": tgt.y, "rarity": tgt.rarity, "last_seen": now, "best": d, "best_t": now}
+                self._start_orbit(view, tgt, now)      # v1.1：新目标 → 初始化绕怪半径 + 绕行方向
             else:
                 self.target.update(x=tgt.x, y=tgt.y, last_seen=now)
+                # 目标掉血 = 打到了 → 记时间（自适应半径的「命中」信号）
+                if tgt.hp is not None and (self._tgt_hp is None or tgt.hp < self._tgt_hp - 0.02):
+                    self.orbit_hit_t = now
+                self._tgt_hp = tgt.hp
                 if d < self.target["best"] - 6:
                     self.target["best"] = d
                     self.target["best_t"] = now
-                elif now - self.target["best_t"] > C.STUCK_TIME and d > C.ATTACK_RANGE:
+                elif now - self.target["best_t"] > C.STUCK_TIME and d > max(C.ATTACK_RANGE, (self.standoff or C.ORBIT_RADIUS) + 25):
                     # 卡住：封禁该位置 5 秒并侧向挪开
                     self.blocked.append([tgt.x, tgt.y, now + 5.0])
                     self.target = None
+                    self.standoff = None
                     px, py = -(tgt.y - cy), (tgt.x - cx)
                     n = math.hypot(px, py) or 1
                     sgn = 1 if random.random() < 0.5 else -1
@@ -431,17 +488,46 @@ class Brain:
                     return Action("unstick", *self._aim(*self.avoid_dir, 1.0), False)
 
             ux, uy = (tgt.x - cx) / (d or 1), (tgt.y - cy) / (d or 1)
-            if d <= C.ATTACK_RANGE:
-                if now > self.orbit_next:
+            if self.standoff is None:
+                self._start_orbit(view, tgt, now)
+            enter_r = max(C.ATTACK_RANGE, self.standoff + C.ORBIT_ENTER_MARGIN)
+            # ---- v1.1：绕着打（能打到怪、怪打不到自己） ----
+            # ① 自己被怪打到（这一帧掉血）→ 绕怪半径立刻加大（先退开一点）+ 换绕行方向
+            if prev_hp is not None and view.player_hp < prev_hp - C.ORBIT_HURT_DROP and d <= enter_r + 40:
+                self.standoff = min(self.standoff_base + C.ORBIT_BACKOFF_MAX, self.standoff + C.ORBIT_BACKOFF_STEP)
+                self.orbit_hit_t = now          # 刚挨打：先别再收紧，给新半径一点时间生效
+                self.hit_events += 1
+                if now - self.orbit_flip_t > C.ORBIT_FLIP_COOLDOWN:
                     self.orbit_sign = -self.orbit_sign
-                    self.orbit_next = now + random.uniform(0.9, 1.6)
+                    self.orbit_flip_t = now
+            if d <= enter_r:
+                # ② 一段时间没看到目标掉血（打不到）→ 半径慢慢收紧，直到刚够得着
+                if now - self.orbit_hit_t > C.ORBIT_TIGHTEN_AFTER:
+                    self.standoff = max(C.ORBIT_RADIUS_MIN, self.standoff - C.ORBIT_TIGHTEN_STEP)
+                    self.orbit_hit_t = now - C.ORBIT_TIGHTEN_AFTER * 0.5   # 收紧一次后给它点时间验命中
+                # ③ 切向方向被墙堵 → 换另一侧绕（有冷却，不左右乱翻）
                 tx_, ty_ = -uy * self.orbit_sign, ux * self.orbit_sign
-                radial = max(-1.0, min(1.0, (d - C.ORBIT_RADIUS) / 60.0))
-                dx, dy = tx_ * 0.85 + ux * radial * 0.6, ty_ * 0.85 + uy * radial * 0.6
+                if (now - self.orbit_flip_t > C.ORBIT_FLIP_COOLDOWN and
+                        self._free_dist(view, tx_, ty_, max_dist=float(C.ORBIT_WALL_CHECK), n=6) < C.ORBIT_WALL_CHECK * 0.5):
+                    self.orbit_sign = -self.orbit_sign
+                    self.orbit_flip_t = now
+                    tx_, ty_ = -uy * self.orbit_sign, ux * self.orbit_sign
+                # ④ 切向绕圈 + 径向把距离拉回 standoff；距离太近（<0.8×standoff）优先往外退
+                radial = max(-1.3, min(1.0, (d - self.standoff) / C.ORBIT_RADIAL_GAIN))
+                if d < self.standoff * 0.8:
+                    radial = -1.4
+                dx, dy = tx_ * C.ORBIT_TANGENT + ux * radial * C.ORBIT_RADIAL, ty_ * C.ORBIT_TANGENT + uy * radial * C.ORBIT_RADIAL
                 dx, dy = self._repulse(view, dx, dy, tgt, farm, ignore)
-                return Action("attack", *self._aim(dx, dy, 1.0), True, tgt)
+                return Action("attack", *self._aim(dx, dy, 1.0), True, tgt,
+                              note="orb r%.0f(%+.0f) %s d%d hp%.2f hit%d" % (
+                                  self.standoff, self.standoff - self.standoff_base,
+                                  "cw" if self.orbit_sign > 0 else "ccw", int(d), view.player_hp, self.hit_events))
+            # 追怪：带切向分量的螺旋靠近（不正面冲），到 enter_r 自然接上绕圈
             mag = min(1.0, 0.4 + d / 400.0)
-            dx, dy = self._repulse(view, ux * mag, uy * mag, tgt, farm, ignore)
+            sw = C.ORBIT_CHASE_TANGENT if d < C.APPROACH_ATTACK_RANGE * 1.6 else C.ORBIT_CHASE_TANGENT * 0.4
+            tx_, ty_ = -uy * self.orbit_sign, ux * self.orbit_sign
+            dx, dy = ux * mag + tx_ * sw * mag, uy * mag + ty_ * sw * mag
+            dx, dy = self._repulse(view, dx, dy, tgt, farm, ignore)
             return Action("chase", *self._aim(dx, dy, 1.0), d < C.APPROACH_ATTACK_RANGE, tgt)
 
         # 4) 锁定的目标这一帧没看见 → 去最后看到的位置找它；超过 LOCK_LOST_GRACE 秒 → 认为已打死，解锁换下一个
@@ -457,8 +543,10 @@ class Brain:
                 self.target = None
 
         # 5) 附近有掉落气泡 → 过去捡（深入赶路阶段只捡近处 LOOT_RADIUS_DEEP 内的，远的不管继续赶路）
-        if view.drops:
-            near = min(view.drops, key=lambda dr: self._dist(cx, cy, dr.x, dr.y))
+        #    v1.1：持有最高稀有度 a → rank ≤ a-2 的掉落直接不捡（_drop_ok 过滤）
+        drops = [dr for dr in view.drops if self._drop_ok(dr)]
+        if drops:
+            near = min(drops, key=lambda dr: self._dist(cx, cy, dr.x, dr.y))
             d = self._dist(cx, cy, near.x, near.y)
             if d > 22 and (not depth_mode or d <= C.LOOT_RADIUS_DEEP):
                 dx, dy = (near.x - cx) / d, (near.y - cy) / d

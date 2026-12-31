@@ -156,9 +156,10 @@ class TutorialHelper:
             LOG.info("[tutorial] 执行合成/装配流程…")
             res = loadout.manage_loadout(self.sess.page)
             if self.brain is not None:
-                farm = self.brain.set_equipped(res.get("equip", {}).get("equipped", []))
-                LOG.info("[tutorial] 装配=%s → 可打=%s 忽略=%s 优先=%s",
-                         res.get("equip", {}).get("equipped"), sorted(farm), sorted(self.brain.ignore), self.brain.priority)
+                farm = self.brain.set_equipped(res.get("equip", {}).get("equipped", []), held_max=res.get("held_max"))
+                LOG.info("[tutorial] 装配=%s（槽位 %s）→ 可打=%s 忽略=%s 优先=%s 掉落下限=%s",
+                         res.get("equip", {}).get("equipped"), res.get("slots"), sorted(farm), sorted(self.brain.ignore),
+                         self.brain.priority, C.RARITY_ORDER[self.brain.loot_min_rank] if self.brain.loot_min_rank > 0 else "-")
             save_death_count(0)
             time.sleep(0.6)
         elif "withdraw" in t:
@@ -198,12 +199,13 @@ def do_gear(sess: GameSession, brain: Brain, why: str):
         LOG.info("[gear] %s：清空 → 合成 → 按策略装配", why)
         res = loadout.manage_loadout(sess.page)
         eq = res.get("equip", {}).get("equipped", [])
-        farm = brain.set_equipped(eq)
+        farm = brain.set_equipped(eq, held_max=res.get("held_max"))
         c = res.get("craft", {})
-        LOG.info("[gear] craft attempts=%s colored=%s | equipped=%s heal=%s → 可打=%s 忽略=%s 优先=%s a=%s",
-                 c.get("attempts"), c.get("colored"), eq,
+        LOG.info("[gear] craft attempts=%s colored=%s | slots=%s equipped=%s heal=%s → 可打=%s 忽略=%s 优先=%s a=%s 掉落下限=%s",
+                 c.get("attempts"), c.get("colored"), res.get("slots"), eq,
                  res.get("equip", {}).get("heal"), sorted(farm), sorted(brain.ignore), brain.priority,
-                 C.RARITY_ORDER[brain.rank_a] if brain.rank_a is not None else "-")
+                 C.RARITY_ORDER[brain.rank_a] if brain.rank_a is not None else "-",
+                 C.RARITY_ORDER[brain.loot_min_rank] if brain.loot_min_rank > 0 else "-")
         save_death_count(0)
         return res
     except Exception as e:
@@ -320,10 +322,12 @@ def main():
     brain = Brain()
     st = loadout.load_state()
     if st.get("equipped"):
-        brain.set_equipped(st["equipped"])
-        LOG.info("从 loadout_state.json 恢复装备：%s → 可打=%s 忽略=%s 优先=%s a=%s 主装=%s", st["equipped"], sorted(brain.farm),
+        brain.set_equipped(st["equipped"], held_max=st.get("held_max"))
+        LOG.info("从 loadout_state.json 恢复装备：%s → 可打=%s 忽略=%s 优先=%s a=%s 主装=%s 掉落下限=%s",
+                 st["equipped"], sorted(brain.farm),
                  sorted(brain.ignore), brain.priority,
-                 C.RARITY_ORDER[brain.rank_a] if brain.rank_a is not None else "-", brain.main_rarity)
+                 C.RARITY_ORDER[brain.rank_a] if brain.rank_a is not None else "-", brain.main_rarity,
+                 C.RARITY_ORDER[brain.loot_min_rank] if brain.loot_min_rank > 0 else "-")
     tut = TutorialHelper(sess, brain)
     nav = minimap.MinimapNav()
 
@@ -338,7 +342,7 @@ def main():
     last_nav_t = 0.0
     last_state = None
     hp_hist = deque(maxlen=3)
-    stats = {"kills_marks": 0, "deaths": 0, "frames": 0}
+    stats = {"kills_marks": 0, "deaths": 0, "frames": 0, "attack": 0}
     try:
         while time.time() - t0 < args.seconds:
             loop_t = time.time()
@@ -440,6 +444,8 @@ def main():
             last_state = act.state
             sess.mouse_move(act.mx, act.my)
             sess.set_attack(act.attack)
+            if act.state == "attack":
+                stats["attack"] += 1
 
             # ---- 5) 日志/调试图 ----
             if loop_t - last_status > 2.0:
@@ -476,7 +482,8 @@ def main():
             sess.release_attack()
         except Exception:
             pass
-        LOG.info("结束：frames=%d deaths=%d 用时=%.0fs", stats["frames"], stats["deaths"], time.time() - t0)
+        LOG.info("结束：frames=%d deaths=%d attack=%d hit=%d 用时=%.0fs", stats["frames"], stats["deaths"],
+                 stats["attack"], brain.hit_events, time.time() - t0)
         if not args.keep_open:
             sess.close()
 

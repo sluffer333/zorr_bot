@@ -10,7 +10,10 @@
   4) 装配：优先高稀有度、尽量不重复 → 至少 1 个回血/护盾花瓣 → 蛋最多 1 个 → 排除 LOADOUT_AVOID；
      持有高稀有度时不再装配低 2 级以下的花瓣（持有 Epic 不装 Unusual，持有 Legendary 不装 Rare…）；
      点击按 DOM index 定位（scrollIntoView 滚到卡片），点击后按 DOM 数量变化同步索引，不做重复全量扫描
-  5) 结果写入 loadout_state.json，主循环据此更新「威胁豁免」阶梯
+     v1.1：槽位数不写死 —— 装配前读 build 区 .petal.slot 的个数（随等级解锁会变，read_slots）；
+           持有最高稀有度 a → 不用 rank ≤ a-2 的花瓣合成（来源 rank ≥ a-1，craft_min_src）；
+           同稀有度内按 config.LOADOUT_PREFER 排优先（当前含 Flower / Peas）
+  5) 结果写入 loadout_state.json（equipped / heal / slots / held_max / craft），主循环据此更新「威胁豁免」阶梯与捡不捡的稀有度下限
 """
 import base64
 import json
@@ -513,16 +516,37 @@ def _scan_inventory(page):
 
 
 def _pref(name: str) -> int:
+    """同稀有度内的优先顺序（config.LOADOUT_PREFER）；容错单复数（Pea / Peas 都认）与大小写；不认识的排最后。"""
+    n = (name or "").strip().lower()
+    for i, p in enumerate(C.LOADOUT_PREFER):
+        pl = p.lower()
+        if n == pl or n == pl + "s" or n.rstrip("s") == pl.rstrip("s"):
+            return i
+    return 99
+
+
+def read_slots(page, fallback=None) -> int:
+    """v1.1：读 build 区实际的槽位数（槽位数随等级解锁会变，DOM 里就是 .petal.slot 的个数）。
+    读不到 → 退回 fallback / config.LOADOUT_SLOTS；上限 LOADOUT_SLOTS_MAX 保护。"""
     try:
-        return C.LOADOUT_PREFER.index(name)
-    except ValueError:
-        return 99
+        n = int((page.evaluate(BUILD_JS) or {}).get("n", 0))
+    except Exception:
+        n = 0
+    if n <= 0:
+        n = C.LOADOUT_SLOTS if fallback is None else fallback
+    return max(1, min(int(n), C.LOADOUT_SLOTS_MAX))
 
 
-def _pick_next(infos, equipped):
+def craft_min_src(held_max: int) -> int:
+    """v1.1：持有最高稀有度 rank a → 不用 rank ≤ a-2 的花瓣合成 → 允许的来源最低 rank = a-1。"""
+    return max(0, held_max - (C.OWNED_SKIP_BELOW - 1))
+
+
+def _pick_next(infos, equipped, slots=None):
     """按策略从当前背包信息里选出下一张要装的卡（None=不再装）
 
     equipped: 已装的 info dict 列表 [{name,rarity,desc}, ...]
+    slots: 实际槽位数（v1.1 自适应，读 DOM；None → config.LOADOUT_SLOTS）
     0) 持有高稀有度剪枝：持有最高稀有度 k → 不再装配 rank < k-1 的花瓣（持 Epic 不装 Unusual，持 Legendary 不装 Rare…）
        （例外：若允许档位里没有任何回血花瓣，而低档位有，则仍装一个低档回血花瓣——满足「至少 1 个回血」）
     1) 还没有回血/护盾花瓣 → 先装一个
@@ -530,7 +554,8 @@ def _pick_next(infos, equipped):
     3) 宠物蛋最多 1 个；LOADOUT_AVOID 永不主动装（Pollen 毒雾伤自己）
     """
     infos = [i for i in infos if i["name"] not in C.LOADOUT_AVOID]
-    slots_left = C.LOADOUT_SLOTS - len(equipped)
+    n_slots = C.LOADOUT_SLOTS if slots is None else slots
+    slots_left = n_slots - len(equipped)
     if slots_left <= 0:
         return None
     held_max = max((_rrank(i["rarity"]) for i in infos), default=-1)
@@ -581,7 +606,7 @@ def equip_by_policy(page, infos=None) -> dict:
       · 少 1 张  → 该摞被拿完，后面的索引 -1
       · 其他     → 全量重扫
     """
-    out = {"scanned": 0, "equipped": [], "filled": 0, "heal": []}
+    out = {"scanned": 0, "equipped": [], "filled": 0, "heal": [], "slots": 0}
     if not dialog_open(page, ".dialog.inventory"):
         c = _center(page, ".inventory-btn")
         if not c:
@@ -593,14 +618,17 @@ def equip_by_policy(page, infos=None) -> dict:
         infos, n = _scan_inventory(page)
         LOG.info("[equip] 扫描 %d/%d 张卡片用时 %.1fs", len(infos), n, time.time() - _t)
     out["scanned"] = len(infos)
+    slots = read_slots(page)            # v1.1：槽位数自适应（等级变高会多槽）→ 直接读页面 build 区
+    out["slots"] = slots
+    LOG.info("[equip] 当前槽位数 = %d", slots)
     by_index = {i["idx"]: i for i in infos}
     n_dom = page.evaluate(COUNT_JS, INV_CONTSEL)
     eq_items = []
-    for _ in range(C.LOADOUT_SLOTS + 4):
-        if len(eq_items) >= C.LOADOUT_SLOTS:
+    for _ in range(slots + 4):
+        if len(eq_items) >= slots:
             break
         pool = [by_index[k] for k in sorted(by_index)]
-        info = _pick_next(pool, eq_items)
+        info = _pick_next(pool, eq_items, slots)
         if info is None:
             break
         t_it = time.time()
@@ -628,7 +656,7 @@ def equip_by_policy(page, infos=None) -> dict:
             by_index = {i["idx"]: i for i in infos}
             n_dom = page.evaluate(COUNT_JS, INV_CONTSEL)
             out["scanned"] = max(out["scanned"], len(infos))
-            info2 = _pick_next([by_index[k] for k in sorted(by_index)], eq_items)
+            info2 = _pick_next([by_index[k] for k in sorted(by_index)], eq_items, slots)
             if info2 is None:
                 break
             info = info2
@@ -701,15 +729,20 @@ def manage_loadout(page, craft: bool = True) -> dict:
             LOG.info("[loadout] 背包扫描：%d/%d 张卡片", len(infos0), n0)
             close_dialog(page, ".dialog.inventory")
         attempts = 0
+        res["held_max"] = None
+        res["slots"] = page.evaluate(BUILD_JS).get("n", 0)      # v1.1：槽位数随等级变 → 每次整理时记下/打印
+        LOG.info("[loadout] 当前 build 槽位数=%s", res["slots"])
         if craft and infos0:
-            # 稀有度剪枝：持有最高稀有度 k → 只合成来源 rank ≥ k-2 的（持 Epic 不合成 Common，持 Legendary 不合成 Unusual…）
+            # v1.1 稀有度剪枝：持有最高稀有度 a → 不用 rank ≤ a-2 的花瓣合成（来源 rank 需 ≥ a-1）；原来是 ≥ a-2
             held_max = max((_rrank(i["rarity"]) for i in infos0), default=0)
-            cands = [i for i in infos0 if _rrank(i["rarity"]) >= held_max - 2 and i["name"] not in C.LOADOUT_AVOID]
-            min_src = max(0, held_max - 2)
+            min_src = craft_min_src(held_max)
+            cands = [i for i in infos0 if _rrank(i["rarity"]) >= min_src and i["name"] not in C.LOADOUT_AVOID]
             max_src = max((_rrank(r) for r in C.CRAFT_SOURCES), default=2)
-            LOG.info("[craft] 持有最高稀有度=%s → 来源允许 rank %d..%d；候选 %d 张",
-                     C.RARITY_ORDER[held_max] if 0 <= held_max < len(C.RARITY_ORDER) else held_max,
-                     min_src, max_src, len(cands))
+            res["held_max"] = C.RARITY_ORDER[held_max] if 0 <= held_max < len(C.RARITY_ORDER) else None
+            LOG.info("[craft] 持有最高稀有度=%s → 来源允许 rank %d..%d（不捡/不用 ≤%s 的）；候选 %d 张",
+                     res["held_max"] or held_max, min_src, max_src,
+                     C.RARITY_ORDER[held_max - C.OWNED_SKIP_BELOW] if 0 <= held_max - C.OWNED_SKIP_BELOW < len(C.RARITY_ORDER) else "-",
+                     len(cands))
             res["craft"] = craft_all(page, min_src_rank=min_src, max_src_rank=max_src)
             attempts = res["craft"].get("attempts", 0)
             close_dialog(page, ".dialog.absorb")
@@ -717,6 +750,8 @@ def manage_loadout(page, craft: bool = True) -> dict:
             res["equip"] = equip_by_policy(page)
         else:
             res["equip"] = equip_by_policy(page, infos0)
+        if res["slots"] in (0, None):
+            res["slots"] = res.get("equip", {}).get("slots", 0)
         close_dialog(page, ".dialog.inventory")
     except Exception as e:
         LOG.warning("[loadout] 异常：%s", repr(e)[:160])
@@ -726,6 +761,8 @@ def manage_loadout(page, craft: bool = True) -> dict:
             "ts": time.time(),
             "equipped": res.get("equip", {}).get("equipped", []),
             "heal": res.get("equip", {}).get("heal", []),
+            "slots": res.get("slots", 0),
+            "held_max": res.get("held_max"),
             "craft": res.get("craft", {}),
         })
     except Exception:

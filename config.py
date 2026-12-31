@@ -127,7 +127,24 @@ AVOID_RADIUS = 150          # 非目标怪物/障碍的规避半径(px)
 AVOID_OVERRIDE_RADIUS = 95  # 小于该距离立刻脱离
 ATTACK_RANGE = 85           # 视为"贴身可打"的距离
 APPROACH_ATTACK_RANGE = 190 # 小于该距离即可按住攻击
-ORBIT_RADIUS = 70           # 绕怪半径
+ORBIT_RADIUS = 70           # 基础绕怪半径(px)：锁定目标后想保持的距离（Common 怪）
+# ---------- v1.1 绕着打：能打到怪、怪打不到自己（自适应绕怪半径） ----------
+# 怪越大（稀有度越高）体型越大 → 基础绕怪半径往上加，避免贴脸；之后按「打没打到 / 挨没挨打」自动微调
+ORBIT_RADIUS_EXTRA = {"Common": 0, "Unusual": 10, "Rare": 18, "Epic": 26,
+                      "Legendary": 34, "Mythic": 42, "Ultra": 50, "Super": 58, "unknown": 20}
+ORBIT_RADIUS_MIN = 46        # 自适应收紧下限(px)（再近就贴脸了）
+ORBIT_BACKOFF_STEP = 14      # 自己掉血（被怪打到）→ 绕怪半径立刻加大这么多
+ORBIT_BACKOFF_MAX = 70       # 绕怪半径最多比基础值大这么多
+ORBIT_TIGHTEN_STEP = 6       # 一段时间没打到怪 → 绕怪半径收紧这么多（「尽量能打到怪」）
+ORBIT_TIGHTEN_AFTER = 1.0    # 多久没看到目标掉血算「打不到」(s)
+ORBIT_ENTER_MARGIN = 14      # 进入绕圈状态的距离 = max(ATTACK_RANGE, standoff + 该值)
+ORBIT_HURT_DROP = 0.02       # 自己血量一帧掉这么多 ≈ 被怪打到（约 1px 血条）
+ORBIT_TANGENT = 0.9          # 切向（绕圈）权重
+ORBIT_RADIAL = 0.75          # 径向（调距离）权重
+ORBIT_RADIAL_GAIN = 28.0     # 距离误差 → 径向权重换算（误差 28px = 满权重 1）
+ORBIT_WALL_CHECK = 90        # 切向方向这么远内有墙 → 换绕行方向(px)
+ORBIT_FLIP_COOLDOWN = 1.2    # 换绕行方向的最小间隔(s)，防左右来回翻
+ORBIT_CHASE_TANGENT = 0.45   # 追怪时的切向分量（螺旋靠近，不正面冲）
 MOVE_RADIUS = 240           # 鼠标相对屏幕中心的最大偏移
 CLAMP = (300, 190, 1000, 615)   # 鼠标允许落点范围 (x0,y0,x1,y1)，避开 HUD
 MAX_TARGET_DIST = 520       # 超过该距离的怪不追
@@ -138,15 +155,20 @@ DEEP_PUSH = True            # HP > LOW_HP 时游走尽量往地图深处（高�
 DEEP_SPREAD = 0.85          # 朝深处游走时允许的方向偏角(rad)
 LOOP_HZ = 10                # 主循环频率
 NICK = "GardenBot"
-LOADOUT_SLOTS = 6           # 主 build 槽位数（.petal-rows .petals 第一排）
+# 槽位数（v1.1 自适应）：zorr 的槽位数随等级解锁会变（网上零散数据：220 级 13 槽、255 级 15 槽，没有公开完整表），
+# 所以不写死：每次整理装备时直接读 build 区 .petal.slot 的个数（loadout.read_slots）；读不到才用下面这个兜底值
+LOADOUT_SLOTS = 6           # 兜底槽位数（读 DOM 失败时用）
+LOADOUT_SLOTS_MAX = 30      # 槽位上限保护（读错时不会一口气装几十张）
+# 持有最高稀有度 a 的花瓣 → 不捡 rank <= a-2 的掉落、不用 rank <= a-2 的花瓣合成（v1.1）
+OWNED_SKIP_BELOW = 2
 # 合成：只要同稀有度同种花瓣 >=5 就尝试合成（失败的摧毁损毁已在代码里按「不够 5 就停」处理）
 CRAFT_SOURCES = ("Common", "Unusual", "Rare")   # 允许被消耗来合成的来源稀有度（Common→Unusual, Unusual→Rare, Rare→Epic）
 CRAFT_MAX_ROUNDS = 8        # 一个物种最多尝试几次
 # 装配策略：优先高稀有度非蛋花瓣；蛋类（*Egg）最多 1 个；至少装 1 个有回血/护盾作用的花瓣
 # 排除会坑自己的花瓣：Pollen 掉在地上留毒雾，自己踩上去持续掉血（实测 HP 0.96→0.29 且不回血）
 LOADOUT_AVOID = {"Pollen"}
-# 同稀有度内的优先顺序（不认识的排最后）
-LOADOUT_PREFER = ["Basic", "Faster", "Light", "Third Eye", "Sunflower", "Orange", "Rose", "Missile", "Web", "Avocado"]
+# 同稀有度内的优先装配顺序（不认识的排最后；单复数容错：Pea / Peas 都认）
+LOADOUT_PREFER = ["Flower", "Peas", "Basic", "Faster", "Light", "Third Eye", "Sunflower", "Orange", "Rose", "Missile", "Web", "Avocado"]
 # 回血类花瓣识别：tooltip 的 desc 里出现这些词（"Heals you when consumed." / "Gives you shielding passively."）
 HEAL_KEYWORDS = ("heal", "shield", "regen", "restore")
 
