@@ -110,6 +110,11 @@ SAFE_NEED_NEXT = 3           # 之后每一级需要 3 个不低于上一级的�
 # 新分档规则（2026-12-24）：装配了 ≥HIGH_EQUIP_NEED 个同稀有度 a 的花瓣 →
 #   忽略 rank ≤ a-1 的怪；可打 rank==a 的怪，优先打 rank==a+1 的怪；逃离 rank ≥ a+2 的怪
 HIGH_EQUIP_NEED = 5
+# v1.3：a+2 的怪也打——但不打「洞穴类」（名字含 Hole）和 Wasp（种名由 vision 名字模板匹配得到，见 bot/templates/）
+EXTRA_AVOID_SPECIES = ("wasp", "hole")
+MAP_PX_SCALE = 140.0      # 小地图 1 像素 ≈ 140 世界像素（估算；用于把怪物屏幕位置换算成绝对小地图位置）
+MOB_MEM_TTL = 120.0       # 「记住的怪」绝对位置有效时间(s)：死后这么久内都赶回去
+RUSH_GOAL_DIST = 6        # 赶回旧位置的 BFS 距离 ≤ 这个值（小地图像素）算到了
 IGNORE_KEEP_OUT = 150       # v1.2：被忽略的小怪（rank ≤ a-1）不追不打，但贴到这么近还是会撞上挨打 → 轻微让开
 
 # 锁敌：选定目标后一直打同一只，直到它连续不见 LOCK_LOST_GRACE 秒（视为已打死）才换下一只
@@ -133,6 +138,11 @@ NAV_MIN_SIDE = 205           # 展开后地图方块的边长下限（动画中�
 DEPTH_FIRST = True
 FIGHT_NEAR_RADIUS = 480      # 判定「附近」的半径(px)：这个圈里的怪全部 == 主装备稀有度 才开打
 LOOT_RADIUS_DEEP = 150       # 深入途中只捡这么近的掉落（远的不管，继续赶路）
+# v1.3 捡掉落防乱动：锁定一个掉落点过去（不每帧换最近的那个）；站在掉落堆里就原地等自动吸走
+LOOT_REACH = 16              # 距掉落点 <= 该距离（px）算踩到/吸到，不再挪
+LOOT_MATCH_RADIUS = 70       # 相邻两帧判定「还是锁定的那个掉落」的最大位移(px)
+LOOT_LOCK_TIME = 1.5         # 一个掉落点最多锁定追这么久(s)，超时重选（被墙挡住/拿不到时）
+LOOT_GRACE = 0.35            # 锁定目标短暂丢检（遮挡/闪烁）还能继续朝它走多久(s)
 
 # 卡住自救（v1.8）：位置长时间不动 → 换一边绕 + 挑最空的方向逃
 STUCK_POS_WINDOW = 9.0       # 这么多秒小地图坐标都没变化 → 判定卡住(s)
@@ -236,7 +246,19 @@ CRAFT_MAX_ROUNDS = 8        # 一个物种最多尝试几次
 # 排除会坑自己的花瓣：Pollen 掉在地上留毒雾，自己踩上去持续掉血（实测 HP 0.96→0.29 且不回血）
 LOADOUT_AVOID = {"Pollen"}
 # 同稀有度内的优先装配顺序（不认识的排最后；单复数容错：Pea / Peas 都认）
-LOADOUT_PREFER = ["Flower", "Peas", "Basic", "Faster", "Light", "Third Eye", "Sunflower", "Orange", "Rose", "Missile", "Web", "Avocado"]
+LOADOUT_PREFER = ["Flower", "Peas", "Basic", "Stinger", "Missile", "Rose", "Leaf", "Sunflower", "Magic Rose",
+                  "Rocket", "Tomato", "Wound", "Fang", "Bamboo", "Corn", "Dandelion",
+                  "Faster", "Light", "Third Eye", "Orange", "Web", "Avocado", "Wing"]
+# v1.3 装配按「定位」挑：
+#   heal＝tooltip 描述含 HEAL_KEYWORDS；dps＝描述含 DAMAGE_KEYWORDS 或名字在 LOADOUT_DPS_NAMES 里；egg＝名字以 Egg 结尾；其余算 utility。
+#   规则：先保底 1 个 heal → 优先装 dps（输出）→ 宠物蛋最多 1 个 → utility（加速/扩大视野/减速等功能类）最多 LOADOUT_UTILITY_CAP 个，
+#   剩下的槽位优先装其他输出/回血；同档内仍按 稀有度 → 不重复 → LOADOUT_PREFER。
+# （v1.3 反思：之前拿着一背包 Rare 的 Stinger（大伤害）/Wing 不装，反而按旧优先表装了 Faster/Light/Web 这类功能件；
+#   另外 _scan_inventory 固定滚 6 页只读到 90/145 张卡，后半包 R 级卡根本没看到）
+DAMAGE_KEYWORDS = ("damage", "explosive", "lethal", "puncture")
+LOADOUT_DPS_NAMES = ["Stinger", "Missile", "Peas", "Pea", "Basic", "Rocket", "Tomato", "Wound", "Fang",
+                     "Bamboo", "Corn", "Dandelion", "Flower", "Spike", "Needle"]
+LOADOUT_UTILITY_CAP = 2
 # 回血类花瓣识别：tooltip 的 desc 里出现这些词（"Heals you when consumed." / "Gives you shielding passively."）
 HEAL_KEYWORDS = ("heal", "shield", "regen", "restore")
 

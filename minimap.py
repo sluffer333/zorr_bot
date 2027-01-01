@@ -176,15 +176,26 @@ class MinimapNav:
         self.spawn = None      # 出生点（归一化坐标）
         self.deep_norm = None  # 上一次选定的「最深处」（归一化）——粘住它，防止在两条同样深的岔路间来回跳
         self.last_dir = None   # 上一次给出的导航方向——用于并列路线时的连贯性裁决
+        self.goal = None       # v1.3：临时目标（死后赶回记住的怪位置，归一化坐标）；None=正常「往最深处」
         self.last_npos = None  # 上一次读到的自己位置（归一化）——用于「瞬移」自检
         self.last = None       # 上一次 parse 结果
         self.last_err = None   # 上一次解析失败原因（no_frame / no_rect / small / no_dot）
+
+    def set_goal(self, npos):
+        """v1.3：设临时目标（归一化坐标）→ 导航改为 BFS 到该点而不是最深处"""
+        self.goal = (float(npos[0]), float(npos[1]))
+        self.last_dir = None
+
+    def clear_goal(self):
+        self.goal = None
+        self.last_dir = None
 
     def reset(self):
         """复活/换图后调用：下次读图时把当前自己位置当作出生点。"""
         self.spawn = None
         self.deep_norm = None
         self.last_dir = None
+        self.goal = None
         self.last_npos = None
 
     def parse(self, frame_bgr):
@@ -273,6 +284,35 @@ class MinimapNav:
             self.last = info
             return info
         info["depth"] = float(d_spawn[py, px]) / dmax
+        if self.goal is not None:
+            # v1.3：死者赶回旧位置——BFS 目标改成「记住的怪位置」最近的可行走格，而不是最深处
+            gx, gy = int(self.goal[0] * W), int(self.goal[1] * H)
+            best = None
+            for r in range(max(0, gy - 8), min(H, gy + 9)):
+                for c in range(max(0, gx - 8), min(W, gx + 9)):
+                    if comp[r, c] and d_spawn[r, c] >= 0:
+                        dd = (r - gy) ** 2 + (c - gx) ** 2
+                        if best is None or dd < best[0]:
+                            best = (dd, r, c)
+            if best is not None:
+                gr, gc = best[1], best[2]
+                d2g = _bfs_dist(comp, [(gr, gc)])
+                dist_g = int(d2g[py, px])
+                info["goal"] = True
+                info["dist_px"] = dist_g
+                info["deep"] = (gc, gr)
+                if dist_g < 0:
+                    info["why"] = "goal_unreachable"
+                    return info
+                if dist_g <= C.RUSH_GOAL_DIST:
+                    info["arrived"] = True
+                    info["dir"] = None
+                    return info
+                dvec = _gradient_dir(comp, d2g, py, px, prev=self.last_dir)
+                if dvec is not None:
+                    info["dir"] = dvec
+                    self.last_dir = dvec
+                return info
         deep, self.deep_norm = pick_deep(d_spawn, dmax, W, H, self.deep_norm)
         info["deep"] = deep
         d2 = _bfs_dist(comp, [(deep[1], deep[0])])     # 离最深处的距离

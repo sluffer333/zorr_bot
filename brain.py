@@ -76,7 +76,9 @@ def equip_rule(equipped_rarities):
     ignore = {C.RARITY_ORDER[i] for i in range(0, a)}
     farm = {C.RARITY_ORDER[i] for i in (a, a + 1) if i < n_rar}
     priority = C.RARITY_ORDER[a + 1] if a + 1 < n_rar else None
-    return {"a": a, "ignore": ignore, "farm": farm, "priority": priority}
+    # v1.3：a+2 也打（除洞穴类 / Wasp，见 _in_farm）；a+3 及以上才是真危险源
+    extra = C.RARITY_ORDER[a + 2] if a + 2 < n_rar else None
+    return {"a": a, "ignore": ignore, "farm": farm, "priority": priority, "extra": extra}
 
 
 class Brain:
@@ -127,6 +129,11 @@ class Brain:
         self._pos_ref = None         # (npos, t)：最近一次「有进展」的位置
         self.stuck_events = 0        # 判定卡住的次数（日志用）
         self.last_stuck_note = ""
+        self.loot_tgt = None         # v1.3：当前锁定的掉落点 {x,y,t,seen}（一堆掉落时防止来回换目标）
+        self.extra_rarity = None     # v1.3：a+2 稀有度（也打，除洞穴/Wasp）
+        self.npos = None             # 最近一次小地图里的自己位置（归一化）+ 时间
+        self.mob_mem = None          # v1.3：记住的怪绝对位置 {"map": (mx,my) 归一化, "rarity":..., "t":...}
+        self.rush_goal = False       # v1.3：死后直接赶回 mob_mem 位置（不考虑别的）
 
     # ---------- 装配 → 攻击/威胁集合 ----------
     def set_equipped(self, equipped, held_max=None):
@@ -149,20 +156,39 @@ class Brain:
             self.ignore = set(rule["ignore"])
             self.priority = rule["priority"]
             self.farm = set(rule["farm"])
+            self.extra_rarity = rule.get("extra")
         else:
             self.rank_a = None
             self.ignore = set()
             self.priority = None
             self.farm = self.base_farm | allowed_rarities(self.gear_rarities)
+            self.extra_rarity = None
             cnt = Counter(self.gear_rarities)
             self.main_rarity = (max(cnt.items(), key=lambda kv: (kv[1], _RANK[kv[0]]))[0] if cnt else None)
         return self.farm
 
+    # ---------- v1.3：可打集合（含 a+2 例外） ----------
+    @staticmethod
+    def _species_forbidden(sp: str) -> bool:
+        sp = (sp or "").lower()
+        return any(k in sp for k in C.EXTRA_AVOID_SPECIES) if sp else False
+
+    def _in_farm(self, m: Mob, farm) -> bool:
+        if m.rarity in farm:
+            if m.rarity == self.extra_rarity and self._species_forbidden(getattr(m, "species", "")):
+                return False
+            return True
+        return False
+
     def effective_sets(self, view: View):
-        """返回 (可打集合, 忽略集合)。血量 < LOW_HP：只留 Common/Unusual 可打，其余全部当危险源。"""
+        """返回 (可打集合, 忽略集合)。血量 < LOW_HP：只留 Common/Unusual 可打，其余全部当危险源。
+        v1.3：可打集合额外包含 a+2（实际判断用 _in_farm，洞穴类/Wasp 除外）。"""
         if view.player_hp < C.LOW_HP:
             return set(C.LOW_HP_FARM), set()
-        return set(self.farm), set(self.ignore)
+        s = set(self.farm)
+        if self.extra_rarity:
+            s.add(self.extra_rarity)
+        return s, set(self.ignore)
 
     def effective_farm(self, view: View):
         return self.effective_sets(view)[0]
@@ -186,10 +212,9 @@ class Brain:
     def hazard_radius(m: Mob) -> float:
         return C.RARITY_AVOID_RADIUS.get(m.rarity, C.HAZARD_RADIUS_UNKNOWN)
 
-    @staticmethod
-    def _is_hazard(m: Mob, farm, ignore) -> bool:
-        """不在可打集合也不在忽略集合 → 危险源（包括 unknown 稀有度）。"""
-        return (m.rarity not in farm) and (m.rarity not in ignore)
+    def _is_hazard(self, m: Mob, farm, ignore) -> bool:
+        """不可打（含 a+2 中被排除的洞穴/Wasp、unknown 稀有度）且不在忽略集合 → 危险源。"""
+        return (not self._in_farm(m, farm)) and (m.rarity not in ignore)
 
     def _is_blocked(self, m: Mob, now: float):
         self.blocked = [b for b in self.blocked if b[2] > now]
@@ -224,7 +249,7 @@ class Brain:
         farm = self.farm if farm is None else farm
         ignore = self.ignore if ignore is None else ignore
         for m in view.mobs:
-            if m.rarity in farm:
+            if self._in_farm(m, farm):
                 continue
             if m.rarity in ignore:
                 # v1.2：忽略的小怪不打也不当真威胁，但不该迎面撞上去挨打 → 贴脸时轻微让开
@@ -261,6 +286,7 @@ class Brain:
         self.standoff = None
         self._tgt_hp = None
         self._prev_hp = None
+        self.loot_tgt = None
 
     # ---------- v1.1：掉落稀有度下限 / 自适应绕怪 ----------
     def _drop_ok(self, dr) -> bool:
@@ -271,6 +297,30 @@ class Brain:
         if rk < 0:
             return True
         return rk >= self.loot_min_rank
+
+    def _remember_mob(self, tgt, now):
+        """v1.3：把当前锁定目标换算成小地图归一化绝对位置记下来（自己位置锚点 + 屏幕偏移/缩放）。"""
+        if self.npos is None:
+            return
+        (nx, ny), t = self.npos
+        if now - t > 12.0:
+            return
+        span = 218.0 * C.MAP_PX_SCALE
+        mx = nx + (tgt.x - C.CX) / span
+        my = ny + (tgt.y - C.CY) / span
+        self.mob_mem = {"map": (mx, my), "rarity": tgt.rarity, "species": getattr(tgt, "species", ""), "t": now}
+
+    def start_rush(self, now):
+        """v1.3：死后调用——若记住了怪的位置且还新鲜 → 直接赶过去（不考虑别的）。返回目标归一化坐标或 None。"""
+        m = self.mob_mem
+        if not m or now - m["t"] > C.MOB_MEM_TTL:
+            self.mob_mem = None
+            return None
+        self.rush_goal = True
+        self.depth_latched = True
+        self.target = None
+        self.loot_tgt = None
+        return m["map"]
 
     @staticmethod
     def _orbit_base(rarity: str) -> float:
@@ -298,6 +348,7 @@ class Brain:
         # v1.8：还在往深处赶路（有方向）→ 打怪要过门槛；到达最深处 → 解除，按正常农场规则打
         if arrived:
             self.depth_latched = False
+            self.rush_goal = False      # v1.3：赶回旧位置到了 → 恢复正常
         elif dirv is not None:
             self.depth_latched = True
 
@@ -314,6 +365,7 @@ class Brain:
         换绕行侧（slide_sign 取反）+ 接下来 UNSTICK_DETOUR_TIME 秒挑最空的方向逃。返回 True 表示这次判定了卡住。"""
         if npos is None:
             return False
+        self.npos = (npos, now)       # v1.3：锚点（记住怪绝对位置 / 死后赶回去用）
         if self._pos_ref is None:
             self._pos_ref = (npos, now)
             return False
@@ -427,7 +479,12 @@ class Brain:
         #    只有「附近（FIGHT_NEAR_RADIUS 内）所有怪都和主装备稀有度一样」才停下来打；
         #    否则当赶路：不选新目标、放弃旧锁定，直接去捡近处掉落 / 朝深处走。
         #    到达最深处（arrived → depth_latched=False）或血量 < LOW_HP 时解除门槛，回到正常农场规则。
-        depth_mode = bool(C.DEPTH_FIRST and self.depth_latched and view.player_hp >= C.LOW_HP)
+        if self.rush_goal:
+            depth_mode = True          # v1.3：死后直接赶回记住的怪位置，不考虑别的
+            self.target = None
+            self.loot_tgt = None
+        else:
+            depth_mode = bool(C.DEPTH_FIRST and self.depth_latched and view.player_hp >= C.LOW_HP)
         allow_fight = True
         if depth_mode:
             # v1.2：只看「不忽略」的怪（忽略集合里的是 ≤a-1 的小怪，不算威胁也不该妨碍开打）；
@@ -435,14 +492,14 @@ class Brain:
             #       否则（附近有 a+2 以上的）当赶路绕开。
             #       旧版要求「全是 a」：Jungle 里 a 级怪身边常跟着几只小怪 → 永远不还手，被追着打死。
             near = [m for m in mobs if self._dist(cx, cy, m.x, m.y) <= C.FIGHT_NEAR_RADIUS and m.rarity not in self.ignore]
-            allow_fight = (self.main_rarity is not None and self.main_rarity in farm
-                           and bool(near) and all(m.rarity in farm for m in near))
+            allow_fight = ((not self.rush_goal) and self.main_rarity is not None and self.main_rarity in farm
+                           and bool(near) and all(self._in_farm(m, farm) for m in near))
             if not allow_fight:
                 self.target = None
         cands = []
         if allow_fight:
             for m in mobs:
-                if m.rarity not in farm:
+                if not self._in_farm(m, farm):
                     continue
                 if self._is_blocked(m, now):
                     continue
@@ -450,7 +507,7 @@ class Brain:
                 if d > C.MAX_TARGET_DIST:
                     continue
                 danger_near = any(self._is_hazard(mm, farm, ignore) and self._dist(mm.x, mm.y, m.x, m.y) < self.hazard_radius(mm) * 0.85 for mm in mobs)
-                tier = 0 if (self.priority and m.rarity == self.priority) else 1
+                tier = 0 if (self.priority and m.rarity == self.priority) else (1 if (self.extra_rarity and m.rarity == self.extra_rarity) else 2)
                 score = (tier, d / 100.0 + (0.0 if m.rarity == "Common" else 0.9) + (3.0 if danger_near else 0.0))
                 cands.append((score, m))
         cands.sort(key=lambda t: t[0])
@@ -499,6 +556,7 @@ class Brain:
                     self.avoid_until = now + 0.7
                     return Action("unstick", *self._aim(*self.avoid_dir, 1.0), False)
 
+            self._remember_mob(tgt, now)   # v1.3：记住怪的绝对位置（死后赶回去继续打）
             ux, uy = (tgt.x - cx) / (d or 1), (tgt.y - cy) / (d or 1)
             if self.standoff is None:
                 self._start_orbit(view, tgt, now)
@@ -554,16 +612,53 @@ class Brain:
             else:
                 self.target = None
 
-        # 5) 附近有掉落气泡 → 过去捡（深入赶路阶段只捡近处 LOOT_RADIUS_DEEP 内的，远的不管继续赶路）
+        # 5) 附近有掉落气泡/掉落卡 → 过去捡（深入赶路阶段只捡近处 LOOT_RADIUS_DEEP 内的，远的不管继续赶路）
         #    v1.1：持有最高稀有度 a → rank ≤ a-2 的掉落直接不捡（_drop_ok 过滤）
-        drops = [dr for dr in view.drops if self._drop_ok(dr)]
+        #    v1.3 修「面对一堆掉落物乱动」：
+        #      ① 锁定一个掉落点（LOOT_LOCK_TIME 内不换；丢检一两帧也先过去），不再每帧重选「最近的那个」
+        #         → 一堆掉落位置微微抖动/被遮挡时不会左右横跳；捡到（消失）才换下一个；
+        #      ② 已经站在掉落堆里（剩下的都在脚边 LOOT_REACH 内）→ 原地站住等自动吸走，
+        #         不再「掉落 <=22px 就落回 roam 往前赶路 → 下一帧又回头捡」来回抽。
+        if self.rush_goal:
+            drops = []
+        elif depth_mode:
+            drops = [dr for dr in view.drops if self._drop_ok(dr) and self._dist(cx, cy, dr.x, dr.y) <= C.LOOT_RADIUS_DEEP]
+        else:
+            drops = [dr for dr in view.drops if self._drop_ok(dr)]
         if drops:
-            near = min(drops, key=lambda dr: self._dist(cx, cy, dr.x, dr.y))
-            d = self._dist(cx, cy, near.x, near.y)
-            if d > 22 and (not depth_mode or d <= C.LOOT_RADIUS_DEEP):
-                dx, dy = (near.x - cx) / d, (near.y - cy) / d
-                dx, dy = self._repulse(view, dx, dy, farm=farm, ignore=ignore)
-                return Action("loot", *self._aim(dx, dy, min(1.0, 0.45 + d / 400.0)), False)
+            pick = None
+            lt = self.loot_tgt
+            if lt is not None and now - lt["t"] > C.LOOT_LOCK_TIME:
+                self.loot_tgt = None
+                lt = None
+            if lt is not None:
+                cand = [dr for dr in drops if self._dist(dr.x, dr.y, lt["x"], lt["y"]) <= C.LOOT_MATCH_RADIUS]
+                if cand:
+                    best = min(cand, key=lambda dr: self._dist(dr.x, dr.y, lt["x"], lt["y"]))
+                    lt["x"], lt["y"], lt["seen"] = best.x, best.y, now
+                    pick = (lt["x"], lt["y"])
+                elif now - lt.get("seen", lt["t"]) <= C.LOOT_GRACE:
+                    pick = (lt["x"], lt["y"])                  # 这一两帧被挡/闪了一下：先走过去
+                else:
+                    self.loot_tgt = None                        # 锁定的那个已经捡走了
+            if pick is None and self.loot_tgt is None:
+                near = min(drops, key=lambda dr: self._dist(cx, cy, dr.x, dr.y))
+                if self._dist(cx, cy, near.x, near.y) > C.LOOT_REACH:
+                    self.loot_tgt = {"x": near.x, "y": near.y, "t": now, "seen": now}
+                    pick = (near.x, near.y)
+            if pick is not None:
+                d = self._dist(cx, cy, pick[0], pick[1])
+                if d > C.LOOT_REACH:
+                    dx, dy = (pick[0] - cx) / d, (pick[1] - cy) / d
+                    dx, dy = self._repulse(view, dx, dy, farm=farm, ignore=ignore)
+                    return Action("loot", *self._aim(dx, dy, min(1.0, 0.45 + d / 400.0)), False,
+                                  note="pick(%d,%d) d%d %s" % (pick[0], pick[1], d, "lock" if lt is not None else "new"))
+            else:
+                dn = min(self._dist(cx, cy, dr.x, dr.y) for dr in drops)
+                if dn <= C.LOOT_REACH:
+                    return Action("loot", cx, cy, False, note="hold d%d n%d" % (dn, len(drops)))
+        else:
+            self.loot_tgt = None
 
         # 6) 游走（HP > LOW_HP 时朝地图深处走：优先用小地图导航方向）
         #    v1.8：方向不再「随机试偏角 / 随机翻 ±90°」——改成扇扫挑「最自由」的方向，绕墙固定在一侧

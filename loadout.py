@@ -478,6 +478,22 @@ def _is_heal(info: dict) -> bool:
     return any(k in d for k in C.HEAL_KEYWORDS)
 
 
+def petal_role(info: dict) -> str:
+    """v1.3 装配定位：heal / dps / egg / utility（见 config.LOADOUT_DPS_NAMES、DAMAGE_KEYWORDS）"""
+    name = (info.get("name") or "").strip()
+    if _is_egg(name):
+        return "egg"
+    if _is_heal(info):
+        return "heal"
+    d = (info.get("desc") or "").lower()
+    if any(k in d for k in C.DAMAGE_KEYWORDS):
+        return "dps"
+    low = name.lower()
+    if any(low == n.lower() or low == n.lower() + "s" or low.rstrip("s") == n.lower().rstrip("s") for n in C.LOADOUT_DPS_NAMES):
+        return "dps"
+    return "utility"
+
+
 def _rrank(rarity: str) -> int:
     try:
         return C.RARITY_ORDER.index(rarity)
@@ -491,7 +507,7 @@ def _scan_inventory(page):
     by_idx = {}
     n = 0
     prev = _current_key(page)
-    for _ in range(6):
+    for _ in range(30):          # v1.3：原来固定 6 页 → 背包 145 张只读到 90 张（后半包的高级卡全漏）→ 一直滚到底
         g = page.evaluate(GRID_JS, [INV_CONTSEL, ".petal2"])
         if not g:
             break
@@ -510,6 +526,8 @@ def _scan_inventory(page):
             break
         g2 = _wheel(page, INV_CONTSEL, ".petal2", 160)
         if not g2 or g2["st"] <= g["st"]:
+            if g2 and g2["st"] >= g2["maxst"] - 1:
+                break
             break
     _scroll_top(page, INV_CONTSEL)
     return [by_idx[i] for i in sorted(by_idx)], n
@@ -542,7 +560,7 @@ def craft_min_src(held_max: int) -> int:
     return max(0, held_max - (C.OWNED_SKIP_BELOW - 1))
 
 
-def _pick_next(infos, equipped, slots=None):
+def _pick_next(infos, equipped, slots=None, floor=None):
     """按策略从当前背包信息里选出下一张要装的卡（None=不再装）
 
     equipped: 已装的 info dict 列表 [{name,rarity,desc}, ...]
@@ -550,7 +568,9 @@ def _pick_next(infos, equipped, slots=None):
     0) 持有高稀有度剪枝：持有最高稀有度 k → 不再装配 rank < k-1 的花瓣（持 Epic 不装 Unusual，持 Legendary 不装 Rare…）
        （例外：若允许档位里没有任何回血花瓣，而低档位有，则仍装一个低档回血花瓣——满足「至少 1 个回血」）
     1) 还没有回血/护盾花瓣 → 先装一个
-    2) 其余按 稀有度从高到低 → 尽量不重复（已装过的名字排后面）→ 非蛋优先 → LOADOUT_PREFER
+    2) v1.3 按定位：dps（输出）优先 → 宠物蛋（最多 1 个）→ 其余；
+       utility（加速/视野/减速等功能类）最多 LOADOUT_UTILITY_CAP 个，满了以后其他槽只给 dps / heal；
+       同组内按 稀有度从高到低 → 尽量不重复（已装过的名字排后面）→ LOADOUT_PREFER 排序
     3) 宠物蛋最多 1 个；LOADOUT_AVOID 永不主动装（Pollen 毒雾伤自己）
     """
     infos = [i for i in infos if i["name"] not in C.LOADOUT_AVOID]
@@ -558,8 +578,9 @@ def _pick_next(infos, equipped, slots=None):
     slots_left = n_slots - len(equipped)
     if slots_left <= 0:
         return None
-    held_max = max((_rrank(i["rarity"]) for i in infos), default=-1)
-    floor = held_max - 1          # 允许装配的最低稀有度 rank
+    if floor is None:                              # v1.3：调用方可传入按「整理开始时整包」算好的下限（取卡过程中不放松）
+        held_max = max((_rrank(i["rarity"]) for i in infos), default=-1)
+        floor = held_max - 1          # 允许装配的最低稀有度 rank
     allowed = [i for i in infos if _rrank(i["rarity"]) >= floor]
     eq_names = {e["name"] for e in equipped}
     eg_count = sum(1 for e in equipped if _is_egg(e["name"]))
@@ -567,7 +588,7 @@ def _pick_next(infos, equipped, slots=None):
 
     def key(i):
         dup = 1 if i["name"] in eq_names else 0
-        return (-_rrank(i["rarity"]), dup, 1 if _is_egg(i["name"]) else 0, _pref(i["name"]))
+        return (-_rrank(i["rarity"]), dup, _pref(i["name"]))
 
     if not have_heal:
         heal = [i for i in allowed if _is_heal(i)]
@@ -578,7 +599,22 @@ def _pick_next(infos, equipped, slots=None):
     cand = [i for i in allowed if not (_is_egg(i["name"]) and eg_count >= 1)]
     if not cand:
         return None
-    return sorted(cand, key=key)[0]
+    # v1.3 定位优先：dps 还没凑够「一半的槽位」前只挑 dps
+    dps_need = max(1, n_slots // 2)
+    n_dps = sum(1 for e in equipped if petal_role(e) == "dps")
+    if n_dps < dps_need:
+        dps = [i for i in cand if petal_role(i) == "dps"]
+        if dps:
+            return sorted(dps, key=key)[0]
+    # 功能类有上限：满了之后其余槽只给 dps / heal（宠物蛋按 1 个上限排在 heal 后）
+    n_util = sum(1 for e in equipped if petal_role(e) == "utility")
+    if n_util >= C.LOADOUT_UTILITY_CAP:
+        others = [i for i in cand if petal_role(i) != "utility"]
+        if others:
+            cand = others
+    # 同组顺序：dps → egg → heal → utility（组内按 rarity → 不重复 → PREFER）
+    grp = {"dps": 0, "egg": 1, "heal": 2, "utility": 3}
+    return sorted(cand, key=lambda i: (grp.get(petal_role(i), 3),) + key(i))[0]
 
 
 def _click_inv_index(page, idx):
@@ -619,6 +655,7 @@ def equip_by_policy(page, infos=None) -> dict:
         LOG.info("[equip] 扫描 %d/%d 张卡片用时 %.1fs", len(infos), n, time.time() - _t)
     out["scanned"] = len(infos)
     slots = read_slots(page)            # v1.1：槽位数自适应（等级变高会多槽）→ 直接读页面 build 区
+    held_floor = max((_rrank(i["rarity"]) for i in infos), default=-1) - 1   # v1.3：整包最高稀有度-1（取卡过程中不放松）
     out["slots"] = slots
     LOG.info("[equip] 当前槽位数 = %d", slots)
     by_index = {i["idx"]: i for i in infos}
@@ -628,7 +665,7 @@ def equip_by_policy(page, infos=None) -> dict:
         if len(eq_items) >= slots:
             break
         pool = [by_index[k] for k in sorted(by_index)]
-        info = _pick_next(pool, eq_items, slots)
+        info = _pick_next(pool, eq_items, slots, floor=held_floor)
         if info is None:
             break
         t_it = time.time()
@@ -656,7 +693,7 @@ def equip_by_policy(page, infos=None) -> dict:
             by_index = {i["idx"]: i for i in infos}
             n_dom = page.evaluate(COUNT_JS, INV_CONTSEL)
             out["scanned"] = max(out["scanned"], len(infos))
-            info2 = _pick_next([by_index[k] for k in sorted(by_index)], eq_items, slots)
+            info2 = _pick_next([by_index[k] for k in sorted(by_index)], eq_items, slots, floor=held_floor)
             if info2 is None:
                 break
             info = info2

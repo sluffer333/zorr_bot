@@ -3,7 +3,7 @@
 用法（在本文件夹里）：
     python run_bot.py --seconds 120
     python run_bot.py --seconds 0 --headless --domain 备用域名A
-    python run_bot.py --domain 备用域名B --background --seconds 0
+    python browser_share.py  然后  python run_bot.py --domain 备用域名B --cdp http://127.0.0.1:9222 --seconds 0
 
 流程：开会话 → 进游戏 → 循环{ 引导处理 → 截图 → 视觉分析 → 状态机决策 → 合成鼠标 } → 退出。
 """
@@ -262,14 +262,18 @@ def read_minimap(sess: GameSession, nav: minimap.MinimapNav, brain: Brain, now: 
             return info
         if brain.report_nav_pos(info.get("npos"), now):
             LOG.info("[nav] %s %s", tag, brain.last_stuck_note)
+        if info.get("goal"):
+            LOG.info("[nav] %s 赶回旧位置 目标=%s 距离=%d 步 自己=%s", tag, info["deep"], info["dist_px"], info["player"])
         if info.get("dir") is not None:
             brain.set_nav(info["dir"], now, arrived=False, depth=info["depth"], dist_px=info["dist_px"])
             LOG.info("[nav] %s dir=(%.2f,%.2f) depth=%.2f dist=%d 自己=%s 最深处=%s 出生点=%s",
                      tag, info["dir"][0], info["dir"][1], info["depth"], info["dist_px"],
                      info["player"], info["deep"], info.get("spawn"))
         elif info.get("arrived"):
+            if info.get("goal"):
+                nav.goal = None      # v1.3：赶回旧位置到了 → 恢复「往最深处」
             brain.set_nav(None, now, arrived=True, depth=info["depth"], dist_px=info["dist_px"])
-            LOG.info("[nav] %s 已到地图深处（depth=%.2f dist=%d）→ 解除打怪门槛，附近自由游走", tag, info["depth"], info["dist_px"])
+            LOG.info("[nav] %s 已到%s（depth=%.2f dist=%d）→ 解除打怪门槛，附近自由游走", tag, "旧位置" if info.get("goal") else "地图深处", info["depth"], info["dist_px"])
         else:
             LOG.info("[nav] %s 无导航方向（depth=%.2f dist=%d）", tag, info["depth"], info["dist_px"])
         return info
@@ -309,6 +313,7 @@ def main():
     ap.add_argument("--keep-open", action="store_true", help="结束后不关浏览器（调试用）")
     ap.add_argument("--domain", default=C.DOMAIN,
                     help="在哪个游戏域名上打（默认 zorr.pro）。不同域名账号互不相通，可用不同 --domain 并行多开")
+    ap.add_argument("--cdp", default="", help="v1.3：连到共享浏览器（如 http://127.0.0.1:9222，先跑 browser_share.py）→ 多域名共用一个浏览器进程省内存")
     ap.add_argument("--map", default=C.MAP,
                     help="在主菜单点选哪张地图打（默认 Jungle）。空字符串 = 不切图，沿用 profile 上次选的")
     args = ap.parse_args()
@@ -330,7 +335,7 @@ def main():
                         "请关掉一些程序，或把 Windows 虚拟内存调大（系统属性→高级→性能设置→高级→虚拟内存→更改→勾选“自动管理所有驱动器的分页文件大小”）",
                         _ac)
 
-    sess = GameSession(headed=not args.headless, nick=args.nick, background=args.background)
+    sess = GameSession(headed=not args.headless, nick=args.nick, background=args.background, cdp=(args.cdp or None))
     vision = Vision()
     brain = Brain()
     st = loadout.load_state()
@@ -458,6 +463,11 @@ def main():
                 except Exception as e:
                     LOG.warning("[death] 整理/重进失败：%s", repr(e)[:160])
                 hp_hist.clear()
+                # v1.3：死后不考虑别的，直接赶回记住的怪位置继续打
+                g = brain.start_rush(loop_t)
+                if g is not None:
+                    nav.set_goal(g)
+                    LOG.info("[rush] 记住的怪位置=%s (%s) → 复活后直接赶过去", tuple(round(v, 3) for v in g), brain.mob_mem.get("rarity"))
                 continue
 
             # ---- 3) 截图 + 视觉 ----

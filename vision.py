@@ -10,6 +10,7 @@
 4. 找掉落：稀有度底色的小方块卡片（~40x40，旋转），以及亮绿色吸附气泡。
 """
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
 import cv2
@@ -27,6 +28,7 @@ class Mob:
     rarity: str         # Rarity 名 或 "unknown"
     hp: Optional[float] = None   # 0..1（能算出来时）
     area: int = 0
+    species: str = ""   # v1.3：血条上方名字文字（模板匹配得到的种名，如 "wasp"/"termite hole"；认不出=""）
 
 
 @dataclass
@@ -67,6 +69,71 @@ class Vision:
         self.k_wall_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))   # Jungle 细藤条墙膨胀用
         self.tutorial_rect = None
         self.player_hp_full_px = 45.0   # 满血时 白+粉 连续段长度（实测 44~45，运行时只增不减）
+        # v1.3：怪物种名模板（Fredoka One 渲染，见 bot/templates/*.png）——用来认 Wasp / 洞穴类
+        self.name_templates = []   # [(name, mask(原尺寸 float32), aspect)]
+        tdir = Path(__file__).resolve().parent / "templates"
+        if tdir.is_dir():
+            for fp in sorted(tdir.glob("*.png")):
+                im = cv2.imread(str(fp))
+                if im is None:
+                    continue
+                m = (im.min(axis=2) > 140).astype(np.float32)
+                ys, xs = np.where(m > 0)
+                if len(ys) == 0:
+                    continue
+                m = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+                self.name_templates.append((fp.stem.replace("_", " "), m, m.shape[1] / float(m.shape[0])))
+
+    def _species_mask(self, img_bgr, cx, bar_top):
+        H, W = img_bgr.shape[:2]
+        y0, y1 = max(0, bar_top - 34), bar_top - 2
+        x0, x1 = max(0, cx - 110), min(W, cx + 110)
+        if y1 - y0 < 8:
+            return None
+        roi = img_bgr[y0:y1, x0:x1]
+        m = (roi.min(axis=2) > 205).astype(np.uint8) * 255
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 2)))
+        n, lab, st, cen = cv2.connectedComponentsWithStats(m, 8)
+        best = None
+        for i in range(1, n):
+            x, y, w, h, a = st[i]
+            if not (8 <= h <= 28 and 26 <= w <= 230 and w >= 1.6 * h):
+                continue
+            if a < 0.15 * w * h:
+                continue
+            ccx = x0 + x + w / 2.0
+            score = abs(ccx - cx)
+            if best is None or score < best[0]:
+                best = (score, x, y, w, h)
+        if best is None:
+            return None
+        _, x, y, w, h = best
+        return (m[y:y + h, x:x + w] > 0).astype(np.float32)
+
+    def _classify_species(self, img_bgr, cx, bar_top):
+        if not self.name_templates:
+            return ""
+        mask = self._species_mask(img_bgr, cx, bar_top)
+        if mask is None or mask.shape[0] < 6 or mask.shape[1] < 20:
+            return ""
+        ar = mask.shape[1] / float(mask.shape[0])
+        a = mask - mask.mean()
+        na = float(np.linalg.norm(a)) or 1.0
+        sc = []
+        for name, tm, tar in self.name_templates:
+            if not (0.75 <= ar / tar <= 1.33):     # 宽高比对不上直接不算（防短词误配长名字）
+                continue
+            b = cv2.resize(tm, (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_AREA)
+            b = b - b.mean()
+            sc.append((float((a * b).sum() / (na * (float(np.linalg.norm(b)) or 1.0))), name))
+        if not sc:
+            return ""
+        sc.sort(reverse=True)
+        top, name = sc[0]
+        second = sc[1][0] if len(sc) > 1 else 0.0
+        if top < 0.55 or top < second * 1.06:
+            return ""
+        return name
 
     # ---------- 主入口 ----------
     def analyze(self, frame_bgr: np.ndarray, dead_hint: bool = False) -> View:
@@ -194,7 +261,8 @@ class Vision:
                 total_w = w + ext
                 hp = w / float(total_w) if total_w else None
             rarity, _ = self._classify_rarity(img_bgr, cx, bar_bot + 1)
-            mobs.append(Mob(x=cx, y=bar_top - 30, bar_cx=cx, bar_top=bar_top, rarity=rarity, hp=hp, area=int(area)))
+            species = self._classify_species(img_bgr, cx, bar_top) if self.name_templates else ""
+            mobs.append(Mob(x=cx, y=bar_top - 30, bar_cx=cx, bar_top=bar_top, rarity=rarity, hp=hp, area=int(area), species=species))
         mobs.sort(key=lambda m: abs(m.bar_cx - C.CX) + abs(m.y - C.CY))
         return mobs
 

@@ -2,6 +2,7 @@
 import base64
 import logging
 import time
+from pathlib import Path
 from typing import Optional
 
 import cv2
@@ -98,8 +99,54 @@ GAME_READY_JS = """() => {
 }"""
 
 
+def share_state_path():
+    """v1.3 方案2：共享浏览器模式下，各域名的账号存档（cookies+localStorage）json"""
+    return C.ROOT / ("share_state%s.json" % C.SUFFIX)
+
+
+def export_profile_state(profile_dir, state_path, timeout=30.0):
+    """把旧的持久化 profile（登录过的账号）导出成 storage_state json，供共享浏览器模式第一次使用。"""
+    pw = sync_playwright().start()
+    ctx = None
+    try:
+        ctx = pw.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir), headless=True,
+            viewport={"width": C.W, "height": C.H}, args=list(LAUNCH_ARGS) + HEADLESS_ARGS)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        try:
+            page.goto("https://%s/" % C.DOMAIN, wait_until="domcontentloaded", timeout=int(timeout * 1000))
+        except Exception:
+            pass
+        time.sleep(1.5)
+        ctx.storage_state(path=str(state_path))
+        return state_path.exists()
+    finally:
+        try:
+            if ctx:
+                ctx.close()
+        except Exception:
+            pass
+        try:
+            pw.stop()
+        except Exception:
+            pass
+
+
+def export_profile_state_subproc(profile_dir, state_path, timeout=90.0):
+    """同 export_profile_state，但用子进程跑（同步 Playwright 不能在自己的 asyncio loop 里再起一个）"""
+    import subprocess
+    import sys
+    code = ("import sys; sys.path.insert(0, r'%s'); import session as S; S.export_profile_state(r'%s', r'%s')"
+            % (Path(__file__).resolve().parent, str(profile_dir), str(state_path)))
+    try:
+        subprocess.run([sys.executable, "-c", code], timeout=timeout, check=False)
+    except Exception:
+        pass
+    return Path(state_path).exists()
+
+
 class GameSession:
-    def __init__(self, headed: bool = True, nick: str = C.NICK, background: bool = False):
+    def __init__(self, headed: bool = True, nick: str = C.NICK, background: bool = False, cdp: str = None):
         self.headed = headed
         self.nick = nick
         self.background = background
@@ -108,26 +155,49 @@ class GameSession:
         self.page = None
         self._attack_down = False
         self._last_mouse = (C.CX, C.CY)
-        self._cdp = None
+        self._cdp = cdp
+        self._browser = None
+        self._share_state = None
 
     # ---------- 生命周期 ----------
     def start(self):
         self._pw = sync_playwright().start()
-        args = list(LAUNCH_ARGS) + (HEADLESS_ARGS if not self.headed else (BACKGROUND_ARGS if self.background else []))
-        _ap, _ac = C.mem_info()
-        if _ac is not None:
-            LOG.info("[start] 启动前可提交内存余量 %d MB（可用物理 %s MB）", _ac, _ap)
-        try:
-            self.ctx = self._pw.chromium.launch_persistent_context(
-                user_data_dir=str(C.PROFILE_DIR), headless=not self.headed,
-                viewport={"width": C.W, "height": C.H}, args=args,
-            )
-        except Exception as e:
-            if isinstance(e, MemoryError) or "memory" in repr(e).lower() or "commit" in repr(e).lower():
-                raise RuntimeError("启动浏览器失败：内存不足（%s）。请关掉其他程序，或把 Windows 虚拟内存调大（系统属性→高级→性能→虚拟内存→系统管理）后再多开"
-                                   % repr(e)[:110])
-            raise
-        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+        if self._cdp:
+            # v1.3 方案2：连到 browser_share.py 开的那个共享浏览器（多个域名共用一个浏览器进程 → 省内存）
+            try:
+                self._browser = self._pw.chromium.connect_over_cdp(self._cdp)
+            except Exception as e:
+                raise RuntimeError("连接共享浏览器失败（%s）：先另开一个终端跑 python browser_share.py 再跑本命令" % repr(e)[:120])
+            self._share_state = share_state_path()
+            if not self._share_state.exists() and C.PROFILE_DIR.is_dir():
+                LOG.info("[start] 共享模式：首次使用，把已有账号存档 %s 导出 → %s", C.PROFILE_DIR.name, self._share_state.name)
+                try:
+                    ok = export_profile_state_subproc(C.PROFILE_DIR, self._share_state)
+                    if not ok:
+                        LOG.warning("[start] 导出旧账号存档未成功（将作为新游客进游戏）")
+                except Exception as e:
+                    LOG.warning("[start] 导出旧账号存档失败（将作为新游客进游戏）：%s", repr(e)[:120])
+            kw = {"viewport": {"width": C.W, "height": C.H}}
+            if self._share_state.exists():
+                kw["storage_state"] = str(self._share_state)
+            self.ctx = self._browser.new_context(**kw)
+            self.page = self.ctx.new_page()
+        else:
+            args = list(LAUNCH_ARGS) + (HEADLESS_ARGS if not self.headed else (BACKGROUND_ARGS if self.background else []))
+            _ap, _ac = C.mem_info()
+            if _ac is not None:
+                LOG.info("[start] 启动前可提交内存余量 %d MB（可用物理 %s MB）", _ac, _ap)
+            try:
+                self.ctx = self._pw.chromium.launch_persistent_context(
+                    user_data_dir=str(C.PROFILE_DIR), headless=not self.headed,
+                    viewport={"width": C.W, "height": C.H}, args=args,
+                )
+            except Exception as e:
+                if isinstance(e, MemoryError) or "memory" in repr(e).lower() or "commit" in repr(e).lower():
+                    raise RuntimeError("启动浏览器失败：内存不足（%s）。请关掉其他程序，或把 Windows 虚拟内存调大（系统属性→高级→性能→虚拟内存→系统管理）后再多开"
+                                       % repr(e)[:110])
+                raise
+            self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.open_game()
         self.ensure_map()                 # v1.2：只打 Jungle —— 主菜单里点选地图标签
         try:
@@ -233,16 +303,28 @@ class GameSession:
         return False
 
     def close(self):
+        if self._share_state is not None and self.ctx is not None:
+            try:
+                self.ctx.storage_state(path=str(self._share_state))   # v1.3：共享模式退出时保存本域名账号存档
+            except Exception:
+                pass
         try:
             if self.ctx:
                 self.ctx.close()
         except Exception:
             pass
+        if self._browser is not None:
+            try:
+                self._browser.close()      # 只断开 CDP 连接，共享浏览器本身留给其他域名/由 browser_share.py 管
+            except Exception:
+                pass
         try:
             if self._pw:
                 self._pw.stop()
         except Exception:
             pass
+        self._browser = None
+        self.ctx = None
 
     # ---------- DOM 状态 ----------
     def _js_center(self, sel):
