@@ -359,12 +359,39 @@ def _open_craft(page):
 _PARK = (1272, 692)
 
 
-def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank: int = 2) -> dict:
-    """截图判色 + 滚动扫描 craft 列表的合成流程（不再按物种盲试）。
+def _click_craft_card(page, cx, cy, max_clicks=None):
+    """v1.3.1：同一张卡连点多次，把花瓣尽量全放进合成台（满 5 片 / 再点数量不变就停）。
+    返回最后一次 CRAFT_STATE_JS 结果。"""
+    max_clicks = C.CRAFT_MAX_CLICKS if max_clicks is None else max_clicks
+    try:
+        prev_occ = (page.evaluate(CRAFT_STATE_JS) or {}).get("occ", 0)
+    except Exception:
+        prev_occ = 0
+    st = {}
+    for _ in range(max_clicks):
+        page.mouse.click(cx, cy)
+        time.sleep(0.16)
+        try:
+            st = page.evaluate(CRAFT_STATE_JS) or {}
+        except Exception:
+            st = {}
+        if st.get("btnOn"):
+            break
+        occ = st.get("occ", 0)
+        if occ <= prev_occ:
+            break          # 再点也不会多 → 包里这摞放完了
+        prev_occ = occ
+    return st
 
-    · 逐页滚 craft 列表 → CDP 截图 → 对每张可见卡片判色（empty/gray/color）
-    · 只有彩色卡（非灰）才悬停读 名称/稀有度（稀有度剪枝：min_src_rank ≤ rank ≤ max_src_rank）
-    · 点卡上板 → occ==5（btnOn）才点 Craft；失败/成功后取下板上剩余；有新合成 → 从头再滚一波
+
+def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank: int = 2) -> dict:
+    """截图判色 + 滚动扫描 craft 列表的合成流程（v1.3.1）。
+
+    · 从列表顶部往下扫，**不因一次合成就回到顶部重来**（以前每次都从顶重扫 + wave/次数上限 → 只合得到排在
+      最前面的 A/B 开头的卡；现在合成完就地把当前页重读一遍继续往下扫，扫完一整轮没得合才结束）
+    · 每张彩卡悬停读 名称/稀有度（稀有度剪枝：min_src_rank ≤ rank ≤ max_src_rank）
+    · **同一张卡连点多次**（_click_craft_card）：一次点一片，点到合成台满 5 片（btnOn）或再点数量不变 → 才点 Craft
+    · 合成完把板上剩余取下，再继续
     """
     max_rounds = C.CRAFT_MAX_ROUNDS if max_rounds is None else max_rounds
     res = {"attempts": 0, "log": [], "rate": "", "waves": 0, "pages": 0, "colored": 0, "skipped": []}
@@ -373,15 +400,16 @@ def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank:
         return res
     _set_search(page, "")
     _unload_board(page)
-    skipped = set()
     done = False
-    for wave in range(6):
-        if done:
+    for sweep in range(10):
+        if done or res["attempts"] >= max_rounds:
             break
         res["waves"] += 1
         _scroll_top(page, CRAFT_CONTSEL)
-        crafted = False
-        for pi in range(14):
+        crafted_in_sweep = False
+        skipped = set()
+        pi = 0
+        while pi < 30:
             g = page.evaluate(CRAFT_VIS_JS)
             if not g or not g.get("items"):
                 break
@@ -404,6 +432,7 @@ def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank:
                      cnt.get("gray", 0), cnt.get("empty", 0), cnt.get("skip", 0), len(colors))
             res["colored"] += len(colors)
             prev = _current_key(page)
+            crafted = False
             for (idx, x, y, w, h) in colors:
                 cx, cy = x + w // 2, y + h // 2
                 try:
@@ -425,17 +454,17 @@ def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank:
                         res["skipped"].append(f"{rarity}:{name}")
                         res["log"].append(f"跳过 {rarity}:{name}（稀有度剪枝，持高分档 {C.RARITY_ORDER[min_src_rank]} 起）")
                     continue
+                if (name, rarity) in skipped:
+                    continue
                 if res["attempts"] >= max_rounds:
                     done = True
                     break
-                page.mouse.click(cx, cy)
-                time.sleep(0.28)
-                st = page.evaluate(CRAFT_STATE_JS) or {}
+                # v1.3.1：连点多次，把这一摞尽量都放进合成台
+                st = _click_craft_card(page, cx, cy)
                 res["rate"] = st.get("rate", res["rate"])
                 if not st.get("btnOn"):
-                    if (name, rarity) not in skipped:
-                        skipped.add((name, rarity))
-                        res["log"].append(f"{rarity}:{name} 是彩卡但 occ={st.get('occ')} <5 → 跳过")
+                    skipped.add((name, rarity))
+                    res["log"].append(f"{rarity}:{name} 点满后 occ={st.get('occ')} 还是不够 5 → 跳过")
                     _unload_board(page)
                     continue
                 cb = _center(page, ".dialog.absorb .craft-btn")
@@ -452,15 +481,18 @@ def craft_all(page, max_rounds: int = None, min_src_rank: int = 0, max_src_rank:
                 if st2.get("occ", 0) > 0:
                     _unload_board(page)
                 crafted = True
-                break   # 列表已变 → 重头再来一波
-            if crafted:
+                crafted_in_sweep = True
+                skipped.clear()     # 背包变了，之前跳过的卡可能凑够了 → 下轮重读当前页时再试
                 break
+            if crafted:
+                continue            # 列表变了 → 重读当前页（不回到顶部）
             if g["st"] >= g["maxst"] - 1:
                 break
             g2 = _wheel(page, CRAFT_CONTSEL, ".item-slot2", 170.0)
             if not g2 or g2["st"] <= g["st"]:
                 break
-        if not crafted:
+            pi += 1
+        if not crafted_in_sweep:
             break
     _unload_board(page)
     LOG.info("[craft] 完成：合成 %d 次，%d 波 %d 页，彩卡 %d 张，用时 %.1fs",
@@ -502,12 +534,16 @@ def _rrank(rarity: str) -> int:
 
 
 def _scan_inventory(page):
-    """滚轮滚动 + 悬停 tooltip，读全背包卡片。返回 ([{idx,name,rarity,desc}], DOM 卡片总数)。"""
+    """滚轮滚动 + 悬停 tooltip，读背包卡片。v1.3.1：只遍历最高的前 INVENTORY_SCAN_TIERS 个稀有度档
+    （例如最高是 Epic → 读 Epic / Rare / Unusual，滚到 Common 就停）。返回 ([{idx,name,rarity,desc}], DOM 卡片总数)。"""
     _scroll_top(page, INV_CONTSEL)
     by_idx = {}
     n = 0
     prev = _current_key(page)
-    for _ in range(30):          # v1.3：原来固定 6 页 → 背包 145 张只读到 90 张（后半包的高级卡全漏）→ 一直滚到底
+    top_rank = None
+    tiers = max(1, int(getattr(C, "INVENTORY_SCAN_TIERS", 3)))
+    stopped = False
+    for _ in range(30):
         g = page.evaluate(GRID_JS, [INV_CONTSEL, ".petal2"])
         if not g:
             break
@@ -520,8 +556,16 @@ def _scan_inventory(page):
                 page.mouse.move(x + 2, y + 2)
                 info = cursor_info(page, x, y, prev_key=prev, timeout=0.45)
             if info and info.get("name"):
+                rr = _rrank(info["rarity"])
+                if top_rank is None or rr > top_rank:
+                    top_rank = rr
+                if top_rank is not None and top_rank >= 0 and rr >= 0 and rr <= top_rank - tiers:
+                    stopped = True       # 已经进入第 4 档（如最高 Epic 时的 Common）→ 后面的不用看了
+                    break
                 by_idx[idx] = {"idx": idx, "name": info["name"], "rarity": info["rarity"], "desc": info.get("desc", "")}
                 prev = _key(info)
+        if stopped:
+            break
         if g["st"] >= g["maxst"] - 1:
             break
         g2 = _wheel(page, INV_CONTSEL, ".petal2", 160)
@@ -529,6 +573,9 @@ def _scan_inventory(page):
             if g2 and g2["st"] >= g2["maxst"] - 1:
                 break
             break
+    if stopped:
+        LOG.info("[scan] 只扫前 %d 档稀有度（最高 %s）→ 遇到 %s 停", tiers,
+                 C.RARITY_ORDER[top_rank] if top_rank is not None and 0 <= top_rank < len(C.RARITY_ORDER) else "-", info.get("rarity") if info else "-")
     _scroll_top(page, INV_CONTSEL)
     return [by_idx[i] for i in sorted(by_idx)], n
 

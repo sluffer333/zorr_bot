@@ -241,7 +241,10 @@ LOADOUT_SLOTS_MAX = 30      # 槽位上限保护（读错时不会一口气装�
 OWNED_SKIP_BELOW = 2
 # 合成：只要同稀有度同种花瓣 >=5 就尝试合成（失败的摧毁损毁已在代码里按「不够 5 就停」处理）
 CRAFT_SOURCES = ("Common", "Unusual", "Rare")   # 允许被消耗来合成的来源稀有度（Common→Unusual, Unusual→Rare, Rare→Epic）
-CRAFT_MAX_ROUNDS = 8        # 一个物种最多尝试几次
+CRAFT_MAX_ROUNDS = 30       # v1.3.1：单次整理最多合成几次（原来 8 次，且每次都从列表顶部重扫 → 只合得到首字母 A/B 的）
+CRAFT_MAX_CLICKS = 6        # v1.3.1：同一张卡最多点几次（点一次上一片，多点到合成台满 5 片 / 再点数量不变为止）
+# v1.3.1：遍历背包只遍历最高的前 N 个稀有度档（如最高 Epic → 扫 Epic / Rare / Unusual，遇到 Common 就停）
+INVENTORY_SCAN_TIERS = 3
 # 装配策略：优先高稀有度非蛋花瓣；蛋类（*Egg）最多 1 个；至少装 1 个有回血/护盾作用的花瓣
 # 排除会坑自己的花瓣：Pollen 掉在地上留毒雾，自己踩上去持续掉血（实测 HP 0.96→0.29 且不回血）
 LOADOUT_AVOID = {"Pollen"}
