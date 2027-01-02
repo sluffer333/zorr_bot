@@ -12,6 +12,8 @@ from collections import deque
 import cv2
 import numpy as np
 
+import config as C
+
 REG = (980, 0, 1280, 280)   # 小地图/展开后大地图所在区域（x0, y0, x1, y1）
 MIN_RECT = 160              # 展开后地图边长阈值（未展开时只有 ~90px）
 INSET = 4                   # 黑色圆角边框内缩
