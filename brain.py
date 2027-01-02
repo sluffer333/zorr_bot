@@ -289,11 +289,18 @@ class Brain:
         self.loot_tgt = None
 
     # ---------- v1.1：掉落稀有度下限 / 自适应绕怪 ----------
+    @staticmethod
+    def _drop_rank(dr) -> int:
+        """掉落卡的稀有度 rank（bubble 按 Common=0 算；未知种类返回 -1）。"""
+        if getattr(dr, "kind", "") == "bubble":
+            return 0
+        return _RANK.get(getattr(dr, "kind", ""), -1)
+
     def _drop_ok(self, dr) -> bool:
         """持有最高稀有度 a → 不捡 rank ≤ a-2 的掉落；未知种类（如小写 kind）不滤；绿色气泡按 Common 算。"""
         if self.loot_min_rank <= 0:
             return True
-        rk = 0 if getattr(dr, "kind", "") == "bubble" else _RANK.get(getattr(dr, "kind", ""), -1)
+        rk = self._drop_rank(dr)
         if rk < 0:
             return True
         return rk >= self.loot_min_rank
@@ -488,24 +495,28 @@ class Brain:
         allow_fight = True
         if depth_mode:
             # v1.3.2：赶路阶段（depth_latched）附近（FIGHT_NEAR_RADIUS 内）至少要凑够 DEPTH_MIN_PRIORITY 只
-            #         a+1（priority）怪才停下来打；不够就一直往地图深处走。这阶段不锁 a 级的怪（只打 a+1 / a+2），
-            #         附近有 a+3 及以上的危险怪（_in_farm 为假）也不开打。
+            #         a+1（priority）怪才停下来打；不够就一直往地图深处走。
+            #         这阶段不打 <= a 的怪（只打 a+1 / a+2；a+2 的洞穴类/Wasp 由 _in_farm 排除），
+            #         附近有 a+3 及以上危险怪也不开打。
             near = [m for m in mobs if self._dist(cx, cy, m.x, m.y) <= C.FIGHT_NEAR_RADIUS and m.rarity not in self.ignore]
             prio_near = [m for m in near if self.priority and m.rarity == self.priority and self._in_farm(m, farm)]
             allow_fight = ((not self.rush_goal) and self.main_rarity is not None and self.main_rarity in farm
                            and len(prio_near) >= C.DEPTH_MIN_PRIORITY
                            and all(self._in_farm(m, farm) for m in near))
+            a_rank = _RANK.get(self.main_rarity, -1)
             if not allow_fight:
                 self.target = None
-            elif self.target is not None and self.target.get("rarity") == self.main_rarity:
-                self.target = None          # 赶路阶段不锁 a 怪
+            elif self.target is not None and _RANK.get(self.target.get("rarity"), -1) <= a_rank:
+                self.target = None          # 赶路阶段不锁 <= a 的怪
+        else:
+            a_rank = -1
         cands = []
         if allow_fight:
             for m in mobs:
                 if not self._in_farm(m, farm):
                     continue
-                if depth_mode and m.rarity == self.main_rarity:
-                    continue                # v1.3.2：赶路阶段不锁 a 怪（只打 a+1 / a+2）
+                if depth_mode and _RANK.get(m.rarity, -1) <= a_rank:
+                    continue                # v1.3.2：赶路（赶往高级区）途中不打 <= a 的怪，只打 a+1 / a+2
                 if self._is_blocked(m, now):
                     continue
                 d = self._dist(cx, cy, m.x, m.y)
@@ -627,7 +638,11 @@ class Brain:
         if self.rush_goal:
             drops = []
         elif depth_mode:
-            drops = [dr for dr in view.drops if self._drop_ok(dr) and self._dist(cx, cy, dr.x, dr.y) <= C.LOOT_RADIUS_DEEP]
+            # v1.3.2：赶往高级区途中不刻意捡 <= a-1 的掉落（只捡 >= a 的；a = 主装备稀有度）
+            ar = _RANK.get(self.main_rarity, -1)
+            drops = [dr for dr in view.drops if self._drop_ok(dr)
+                     and (ar < 0 or self._drop_rank(dr) < 0 or self._drop_rank(dr) >= ar)
+                     and self._dist(cx, cy, dr.x, dr.y) <= C.LOOT_RADIUS_DEEP]
         else:
             drops = [dr for dr in view.drops if self._drop_ok(dr)]
         if drops:
