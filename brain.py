@@ -487,20 +487,25 @@ class Brain:
             depth_mode = bool(C.DEPTH_FIRST and self.depth_latched and view.player_hp >= C.LOW_HP)
         allow_fight = True
         if depth_mode:
-            # v1.2：只看「不忽略」的怪（忽略集合里的是 ≤a-1 的小怪，不算威胁也不该妨碍开打）；
-            #       附近不忽略的怪全在可打档（a 或 a+1，没有更高的压场）才停下来打——优先打 a+1，其次 a；
-            #       否则（附近有 a+2 以上的）当赶路绕开。
-            #       旧版要求「全是 a」：Jungle 里 a 级怪身边常跟着几只小怪 → 永远不还手，被追着打死。
+            # v1.3.2：赶路阶段（depth_latched）附近（FIGHT_NEAR_RADIUS 内）至少要凑够 DEPTH_MIN_PRIORITY 只
+            #         a+1（priority）怪才停下来打；不够就一直往地图深处走。这阶段不锁 a 级的怪（只打 a+1 / a+2），
+            #         附近有 a+3 及以上的危险怪（_in_farm 为假）也不开打。
             near = [m for m in mobs if self._dist(cx, cy, m.x, m.y) <= C.FIGHT_NEAR_RADIUS and m.rarity not in self.ignore]
+            prio_near = [m for m in near if self.priority and m.rarity == self.priority and self._in_farm(m, farm)]
             allow_fight = ((not self.rush_goal) and self.main_rarity is not None and self.main_rarity in farm
-                           and bool(near) and all(self._in_farm(m, farm) for m in near))
+                           and len(prio_near) >= C.DEPTH_MIN_PRIORITY
+                           and all(self._in_farm(m, farm) for m in near))
             if not allow_fight:
                 self.target = None
+            elif self.target is not None and self.target.get("rarity") == self.main_rarity:
+                self.target = None          # 赶路阶段不锁 a 怪
         cands = []
         if allow_fight:
             for m in mobs:
                 if not self._in_farm(m, farm):
                     continue
+                if depth_mode and m.rarity == self.main_rarity:
+                    continue                # v1.3.2：赶路阶段不锁 a 怪（只打 a+1 / a+2）
                 if self._is_blocked(m, now):
                     continue
                 d = self._dist(cx, cy, m.x, m.y)
